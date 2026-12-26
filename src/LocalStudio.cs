@@ -1,0 +1,208 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+public class DockDesign {
+    public string Key,Title,Asset,Description;
+    public string[] Options=new string[0];
+}
+public class DockTheme {
+    public string Name,Style;
+    public List<DockDesign> Icons=new List<DockDesign>();
+}
+
+public static partial class LocalStudio {
+    static readonly string Root=Path.Combine(Shell.Dir,"workshop"),Files=Path.Combine(Shell.Dir,"icons");
+    static readonly string Series=Path.Combine(Root,"themes"), Session=Path.Combine(Root,"draft.json");
+    static readonly UTF8Encoding Utf8=new UTF8Encoding(false,true);
+    static readonly JavaScriptSerializer json=new JavaScriptSerializer{MaxJsonLength=16777216};
+    static readonly Dictionary<string,BitmapSource> preview=new Dictionary<string,BitmapSource>();
+    static StudioBrowser window;
+    static bool attempted;
+    public static IntPtr Handle {get{return window!=null&&window.IsVisible?new WindowInteropHelper(window).Handle:IntPtr.Zero;}}
+    public static void Show(string key){
+        if(window==null){
+            var w=new StudioBrowser(key);
+            window=w;w.Closed+=delegate{window=null;Shell.Later(1,Shell.Refresh);};
+            w.Show();Shell.Later(1,Shell.Refresh);
+        }else window.FocusTarget(key);
+        window.WindowState=WindowState.Normal;
+        window.Activate();
+    }
+    static string Hash(byte[] bytes)
+    {
+        using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
+    }
+    static string Hash(string text) { return Hash(Utf8.GetBytes(text)); }
+    static void Write(string path,byte[] bytes)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try {
+            File.WriteAllBytes(tmp,bytes);
+            if(File.Exists(path)) File.Replace(tmp,path,null); else File.Move(tmp,path);
+        } finally { if(File.Exists(tmp)) File.Delete(tmp); }
+    }
+    public class Item
+    {
+        internal string Id,Key,Name,Kind;
+        public string[] Aliases,Names;
+        internal ImageSource Source;
+    }
+    static bool Reporter(string text)
+    {
+        return !String.IsNullOrEmpty(text) && (text.IndexOf("cwusagereporter",StringComparison.OrdinalIgnoreCase)>=0
+            || text.IndexOf("CW Usage Reporter",StringComparison.OrdinalIgnoreCase)>=0
+            || text.IndexOf("CW · 5小时",StringComparison.OrdinalIgnoreCase)>=0
+            || text.IndexOf("CW Token",StringComparison.OrdinalIgnoreCase)>=0
+            || text.Equals("CW",StringComparison.OrdinalIgnoreCase));
+    }
+    static bool Editable(string k){
+        return !String.IsNullOrWhiteSpace(k)&&k!="cw"&&k!="date"&&k!="clock"&&!(k.StartsWith("tray:",StringComparison.OrdinalIgnoreCase)&&Reporter(k));
+    }
+    static string AssetPath(string name){
+        if(String.IsNullOrEmpty(name)||!Regex.IsMatch(name,@"\A[a-zA-Z0-9_-]{1,96}\.png\z"))throw new IOException("图标名称无效。");
+        return Path.Combine(Files,name);
+    }
+    public static BitmapSource LoadAsset(string asset){return IconStore.Decode(AssetPath(asset));}
+    public static BitmapSource Thumb(string asset){
+        if(String.IsNullOrEmpty(asset))return null;
+        BitmapSource image;
+        if(preview.TryGetValue(asset,out image))return image;
+        try{
+            using(var f=File.OpenRead(AssetPath(asset))){
+                var b=new BitmapImage();b.BeginInit();b.StreamSource=f;b.DecodePixelWidth=196;
+                b.CacheOption=BitmapCacheOption.OnLoad;b.CreateOptions=BitmapCreateOptions.IgnoreColorProfile;
+                b.EndInit();b.Freeze();image=b;
+            }
+            if(preview.Count>110)preview.Clear();
+            return preview[asset]=image;
+        }catch{return null;}
+    }
+    public static string Store(BitmapSource src){
+        using(var stream=new MemoryStream()){
+            var e=new PngBitmapEncoder();e.Frames.Add(BitmapFrame.Create(src));e.Save(stream);
+            var bytes=stream.ToArray();string key="local-"+Hash(bytes)+".png";
+              string path=AssetPath(key);
+              if(!File.Exists(path)){
+                  try{Write(path,bytes);}
+                  catch(IOException){
+                      // Another worker can finish the same content-addressed PNG first.
+                      if(!File.Exists(path)||Hash(File.ReadAllBytes(path))!=Hash(bytes))throw;
+                  }
+              }
+            return key;
+        }
+    }
+    public static BitmapSource Original(Item item){
+        if(item.Source is BitmapSource)return (BitmapSource)item.Source;
+        var view=AppArtwork.Create(item.Id,item.Source,256,false,false);
+        view.Measure(new Size(256,256));view.Arrange(new Rect(0,0,256,256));view.UpdateLayout();
+        var b=new RenderTargetBitmap(256,256,96,96,PixelFormats.Pbgra32);
+        b.Render(view);b.Freeze();return b;
+    }
+    static void Commit(Dictionary<string,string> next){
+        var old=Looks.data.art;
+        Looks.data.art=next;
+        try{Write(Path.Combine(Shell.Dir,"glass.json"),Utf8.GetBytes(json.Serialize(Looks.data)));}
+        catch{Looks.data.art=old;throw;}
+        Looks.revision++;if(!Shell.StudioTesting)Shell.Refresh();
+    }
+    public static void Assign(string key,string asset){
+        if(!Editable(key))return;
+        var next=new Dictionary<string,string>(Looks.data.art);
+        if(asset!=null&&Thumb(asset)==null)throw new IOException("找不到这枚图标，请重新选择。");
+        SetGroup(next,key,asset);
+        Commit(next);
+    }
+    public static int Apply(DockTheme theme){
+        var next=new Dictionary<string,string>(Looks.data.art);
+        int count=0;
+        foreach(var icon in Matching(theme)){
+            if(!Editable(icon.Key)||String.IsNullOrEmpty(icon.Asset))continue;
+            if(!File.Exists(AssetPath(icon.Asset)))throw new IOException("缺少图标文件，本次未更换主题。");
+            SetGroup(next,icon.Key,icon.Asset);count++;
+        }
+        if(count>0)Commit(next);return count;
+    }
+    public static void Reset(){
+        Commit(new Dictionary<string,string>());
+    }
+    static DockTheme Read(string path){return json.Deserialize<DockTheme>(File.ReadAllText(path,Utf8));}
+    public static List<DockTheme> Themes(){
+        var result=new List<DockTheme>();
+        if(Directory.Exists(Series))foreach(var file in Directory.GetFiles(Series,"*.json").OrderByDescending(File.GetLastWriteTimeUtc)){
+            try{var t=Read(file);if(t!=null&&t.Icons!=null)result.Add(t);}catch{Shell.Log("LocalStudio: unreadable series");}
+        }
+        return result;
+    }
+    public static DockTheme Draft(){
+        if(File.Exists(Session))try{return Read(Session);}catch{Shell.Log("LocalStudio: unreadable draft");}
+        return Themes().FirstOrDefault()??new DockTheme{Name="我的主题"};
+    }
+    static string SeriesPath(string name){
+        if(String.IsNullOrWhiteSpace(name))throw new IOException("请先填写主题名。");
+        return Path.Combine(Series,Hash(name.Trim())+".json");
+    }
+    public static void SaveSeries(DockTheme theme){
+        string file=SeriesPath(theme.Name);
+        Write(file,Utf8.GetBytes(json.Serialize(theme)));
+    }
+    public static void Archive(DockTheme theme){
+        string file=SeriesPath(theme.Name);
+        if(!File.Exists(file)||!String.Equals(Read(file).Name,theme.Name,StringComparison.Ordinal))
+            throw new IOException("主题已变更，请重新打开后再操作。");
+        string archive=Path.Combine(Root,"archive");Directory.CreateDirectory(archive);
+        File.Move(file,Path.Combine(archive,Guid.NewGuid().ToString("N")+"-"+Path.GetFileName(file)));
+    }
+    public static void Save(DockTheme theme,bool publish){
+        var data=Utf8.GetBytes(json.Serialize(theme));
+        if(publish)Write(SeriesPath(theme.Name),data);
+        Write(Session,data);
+    }
+    class LegacyRow {
+#pragma warning disable 649
+        public string key,style,description,name,png;
+        public string[] options;
+#pragma warning restore 649
+    }
+    public static void Initialize(){
+        try{Observe();}catch(Exception e){Shell.Log("Catalog "+e.GetType().Name);}
+        if(attempted)return;
+        string file=Path.Combine(Root,"transfer","bundle.json"),marker=Path.Combine(Root,"transferred");
+        if(File.Exists(marker)||!File.Exists(file)){attempted=true;return;}
+        if(!StartCatalog.Ready){StartCatalog.Snapshot();return;}
+        attempted=true;
+        try{
+            var list=json.Deserialize<List<LegacyRow>>(File.ReadAllText(file,Utf8));
+            var known=Inventory().ToDictionary(i=>i.Key);
+            var theme=new DockTheme{Name="macOS · 已选",Style=list[0].style};
+            foreach(var item in list){
+                Item target;
+                if(!known.TryGetValue(item.key,out target))continue;
+                if(!File.Exists(AssetPath(item.png))||item.options.Any(a=>!File.Exists(AssetPath(a))))throw new IOException("图标不全");
+                theme.Icons.Add(new DockDesign{Key=target.Id,Title=target.Name,Description=item.description,Asset=item.png,Options=item.options});
+            }
+            if(theme.Icons.Count==0)throw new IOException("找不到已配对的应用。");
+            if(Looks.data.art.Count>0){
+                var prev=new DockTheme{Name="之前的图标"};
+                foreach(var i in known.Values)if(Looks.data.art.ContainsKey(i.Id))
+                    prev.Icons.Add(new DockDesign{Key=i.Id,Title=i.Name,Asset=Looks.data.art[i.Id]});
+                if(prev.Icons.Count>0)Save(prev,true);
+            }
+            Save(theme,true);int n=Apply(theme);
+            Write(marker,Utf8.GetBytes(n.ToString()));
+            Shell.Log("LocalStudio migrated="+n+"/"+list.Count+" candidates="+theme.Icons.Sum(i=>i.Options.Length));
+        }catch(Exception e){Shell.Log("LocalStudio migration "+e.GetType().Name);}
+    }
+}
+

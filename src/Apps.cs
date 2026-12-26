@@ -1,0 +1,239 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Web.Script.Serialization;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+public class DockApp {
+    public string Key,Name;
+    public ImageSource Icon;
+    public bool Pinned,Active;
+    public List<IntPtr> Windows=new List<IntPtr>();
+    internal string Path;
+    [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32")] static extern bool ShowWindowAsync(IntPtr h,int cmd);
+    [DllImport("user32")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32")] static extern bool PostMessage(IntPtr h,int m,IntPtr w,IntPtr l);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder b,int c);
+    public string Title(IntPtr h){var b=new StringBuilder(512);GetWindowText(h,b,b.Capacity);return b.ToString();}
+    public void Activate(IntPtr h){
+        if(!IsWindow(h))return;
+        if(IsIconic(h)) ShowWindowAsync(h,9);
+        SetForegroundWindow(h);
+    }
+    public void Click(){
+        Windows.RemoveAll(h=>!IsWindow(h));
+        if(Windows.Count==0)NewInstance();
+        else if(Active && Windows.Count==1 && !IsIconic(Windows[0]))ShowWindowAsync(Windows[0],6);
+        else Activate(Windows[Active && Windows.Count>1 ? Windows.Count-1 : 0]);
+    }
+    public void NewInstance(){
+        if(String.Equals(Key,Shell.Exe,StringComparison.OrdinalIgnoreCase)){Dock.Configure();return;}
+        try{
+            var item=Path.StartsWith(DockApps.Prefix,StringComparison.OrdinalIgnoreCase)
+                ? new ProcessStartInfo("explorer.exe",Path) : new ProcessStartInfo(Path);
+            item.UseShellExecute=true;
+            using(var p=Process.Start(item)){}
+        }catch{if(Windows.Count>0)Activate(Windows[0]);}
+    }
+    public void TogglePin(){DockApps.Toggle(this);}
+    public void CloseWindows(){foreach(var h in Windows)if(IsWindow(h))PostMessage(h,16,IntPtr.Zero,IntPtr.Zero);}
+}
+
+public static class DockApps {
+    internal const string Prefix=@"shell:AppsFolder\";
+    static readonly string Store=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SunnyDock","pins.json");
+    static readonly int Own=Process.GetCurrentProcess().Id;
+    static List<string> pins;
+    static List<string> order=new List<string>();
+    static readonly Dictionary<string,ImageSource> icons=new Dictionary<string,ImageSource>();
+    static readonly Dictionary<string,string> links=new Dictionary<string,string>();
+    static readonly Dictionary<string,string> names=new Dictionary<string,string>();
+    delegate bool Callback(IntPtr hwnd,IntPtr param);
+    [DllImport("user32")] static extern bool EnumWindows(Callback cb,IntPtr p);
+    [DllImport("user32")] static extern bool EnumChildWindows(IntPtr parent,Callback cb,IntPtr p);
+    [DllImport("user32")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern IntPtr GetWindow(IntPtr h,int cmd);
+    [DllImport("user32")] static extern int GetWindowLongW(IntPtr h,int i);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder b,int len);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr h,int attr,out int v,int n);
+    [DllImport("kernel32")] static extern IntPtr OpenProcess(int flags,bool inherit,int pid);
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32",CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h,int flags,StringBuilder b,ref int n);
+    [DllImport("kernel32",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int GetApplicationUserModelId(IntPtr h,ref int n,StringBuilder b);
+    [StructLayout(LayoutKind.Sequential)] struct Size{public int cx,cy;}
+    [ComImport,Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Factory{[PreserveSig]int GetImage(Size size,uint flags,out IntPtr bmp);}
+    [DllImport("shell32",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int SHCreateItemFromParsingName(string s,IntPtr ctx,ref Guid guid,[MarshalAs(UnmanagedType.Interface)]out Factory factory);
+    [DllImport("gdi32")] static extern bool DeleteObject(IntPtr o);
+    static ImageSource Image(string path){
+        ImageSource image;
+        if(icons.TryGetValue(path,out image))return image;
+        Factory factory=null; IntPtr bmp=IntPtr.Zero;
+        try{
+            var guid=typeof(Factory).GUID;
+            if(SHCreateItemFromParsingName(path,IntPtr.Zero,ref guid,out factory)==0 && factory.GetImage(new Size{cx=96,cy=96},4,out bmp)==0){
+                var src=Imaging.CreateBitmapSourceFromHBitmap(bmp,IntPtr.Zero,System.Windows.Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());
+                src.Freeze(); image=src;
+            }
+        }catch{}finally{
+            if(bmp!=IntPtr.Zero)DeleteObject(bmp);
+            if(factory!=null)Marshal.ReleaseComObject(factory);
+        }
+        if(image==null)try{
+            using(var icon=System.Drawing.Icon.ExtractAssociatedIcon(path)??(System.Drawing.Icon)System.Drawing.SystemIcons.Application.Clone()){
+                image=Imaging.CreateBitmapSourceFromHIcon(icon.Handle,System.Windows.Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());image.Freeze();
+            }
+        }catch{}
+        if(icons.Count>200)icons.Clear();
+        return icons[path]=image;
+    }
+    static string Key(string p){
+        string target;
+        if(links.TryGetValue(p,out target))return target;
+        target=p;
+        if(p.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase)){
+            object shell=null,shortcut=null;
+            try{
+                shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+                shortcut=shell.GetType().InvokeMember("CreateShortcut",System.Reflection.BindingFlags.InvokeMethod,null,shell,new object[]{p});
+                var t=(string)shortcut.GetType().InvokeMember("TargetPath",System.Reflection.BindingFlags.GetProperty,null,shortcut,null);
+                if(!String.IsNullOrEmpty(t))target=t;
+            }catch{}finally{
+                if(shortcut!=null)Marshal.ReleaseComObject(shortcut);
+                if(shell!=null)Marshal.ReleaseComObject(shell);
+            }
+        }
+        return links[p]=target.ToLowerInvariant();
+    }
+    static string Label(string path){
+        if(names.ContainsKey(path))return names[path];
+        string s=Path.GetFileNameWithoutExtension(path);
+        if(path.StartsWith(Prefix))s=path.Substring(Prefix.Length).Split('_')[0].Split('.').Last();
+        else if(s.Equals("explorer",StringComparison.OrdinalIgnoreCase))s="文件资源管理器";
+        else if(s.Equals("Weixin",StringComparison.OrdinalIgnoreCase))s="微信";
+        else if(path.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))try{
+            var desc=FileVersionInfo.GetVersionInfo(path).FileDescription;
+            if(!String.IsNullOrWhiteSpace(desc))s=desc;
+        }catch{}
+        return names[path]=s;
+    }
+    static void Init(){
+        if(pins!=null)return;
+        try{pins=new JavaScriptSerializer().Deserialize<List<string>>(File.ReadAllText(Store));if(pins!=null){pins.RemoveAll(String.IsNullOrWhiteSpace);return;}}catch{}
+        string bar=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),@"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+        pins=new List<string>{Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe")};
+        foreach(var link in new[]{"Microsoft Edge.lnk","微信.lnk"})if(File.Exists(Path.Combine(bar,link)))pins.Add(Path.Combine(bar,link));
+        Save();
+    }
+    static void Save(){
+        try{Directory.CreateDirectory(Path.GetDirectoryName(Store));File.WriteAllText(Store,new JavaScriptSerializer().Serialize(pins));}catch{}
+    }
+    internal static void Toggle(DockApp a){
+        Init();
+        if(pins.RemoveAll(p=>Key(p)==a.Key)==0)pins.Add(a.Path);
+        Save();
+    }
+    public static void PinFile(string path){
+        Init();
+        if((File.Exists(path)||Directory.Exists(path))&&!pins.Any(p=>Key(p)==Key(path))){pins.Add(path);Save();}
+    }
+    static string ProcessPath(int pid){
+        IntPtr handle=OpenProcess(4096,false,pid);
+        if(handle==IntPtr.Zero)return null;
+        try{
+            int n=1024;var b=new StringBuilder(n);
+            if(GetApplicationUserModelId(handle,ref n,b)==0 && b.ToString().Contains("!"))return Prefix+b;
+            n=b.Capacity;b.Clear();
+            return QueryFullProcessImageName(handle,0,b,ref n)?b.ToString():null;
+        }finally{CloseHandle(handle);}
+    }
+    public static void SortApps(List<DockApp> list,int from,int to){
+        if(from<0||to<0||from>=list.Count||to>=list.Count||from==to)return;
+        var keys=list.Select(a=>a.Key).ToList();
+        string key=keys[from];keys.RemoveAt(from);keys.Insert(to,key);
+        var current=new HashSet<string>(keys);
+        var after=Looks.data.order.Where(s=>!current.Contains(s)).Take(200);
+        Looks.data.order=keys.Concat(after).ToList();Looks.Save();
+    }
+    public static List<DockApp> Get(){
+        Init();
+        var all=new Dictionary<string,DockApp>();
+        var sorted=new List<string>();
+        foreach(string path in pins)try{
+            var k=Key(path);if(all.ContainsKey(k))continue;
+            all[k]=new DockApp{Key=k,Path=path,Pinned=true,Name=Label(path),Icon=Image(path)};
+            sorted.Add(k);
+        }catch{}
+        var fg=GetForegroundWindow();
+        var added=new List<string>();
+        // Include only settings and the local studio from our process. Dock surfaces,
+        // preview popups and the watchdog must never become running apps.
+        var settings=Dock.SettingsHandle;
+        var studio=LocalStudio.Handle;
+        string ownKey=Key(Shell.Exe);
+        DockApp ownApp;
+        if(all.TryGetValue(ownKey,out ownApp)||settings!=IntPtr.Zero||studio!=IntPtr.Zero){
+            if(ownApp==null){
+                ownApp=new DockApp{Key=ownKey,Path=Shell.Exe};
+                all.Add(ownKey,ownApp);added.Add(ownKey);
+            }
+            ownApp.Name="SunnyDock 设置";ownApp.Icon=Settings.Logo;
+            if(settings!=IntPtr.Zero){
+                ownApp.Active=settings==fg;
+                ownApp.Windows.Add(settings);
+            }
+            if(studio!=IntPtr.Zero){
+                ownApp.Name=settings==IntPtr.Zero?"SunnyDock 主题工作室":"SunnyDock";
+                ownApp.Active|=studio==fg;ownApp.Windows.Add(studio);
+            }
+        }
+        EnumWindows(delegate(IntPtr h,IntPtr param){
+            try{
+                if(!IsWindowVisible(h))return true;
+                int pid,cloak; GetWindowThreadProcessId(h,out pid);
+                if(pid==Own||pid==0)return true;
+                int ex=GetWindowLongW(h,-20);
+                if((ex&0x40000)==0 && ((ex&0x08000080)!=0 || GetWindow(h,4)!=IntPtr.Zero || GetWindowTextLength(h)==0))return true;
+                if(DwmGetWindowAttribute(h,14,out cloak,4)==0 && cloak!=0)return true;
+                var cls=new StringBuilder(128); GetClassName(h,cls,128);
+                switch(cls.ToString()){
+                    case "Progman":case "WorkerW":case "Shell_TrayWnd":case "Shell_SecondaryTrayWnd":case "Windows.UI.Core.CoreWindow":case "#32768":return true;
+                }
+                var path=ProcessPath(pid);if(String.IsNullOrEmpty(path))return true;
+                if(path.EndsWith("\\ApplicationFrameHost.exe",StringComparison.OrdinalIgnoreCase)){
+                    string inner=null;
+                    EnumChildWindows(h,delegate(IntPtr child,IntPtr ignored){
+                       int sub; GetWindowThreadProcessId(child,out sub);
+                       if(sub==pid||sub==0)return true;
+                       var childClass=new StringBuilder(128);GetClassName(child,childClass,128);
+                       if(childClass.ToString()=="Windows.UI.Core.CoreWindow")inner=ProcessPath(sub);
+                       return inner==null;
+                    },IntPtr.Zero);
+                    if(String.IsNullOrEmpty(inner))return true;
+                    path=inner;
+                }
+                if(path.EndsWith("\\TextInputHost.exe",StringComparison.OrdinalIgnoreCase) || path.EndsWith("\\LockApp.exe",StringComparison.OrdinalIgnoreCase) || path.EndsWith("\\LogonUI.exe",StringComparison.OrdinalIgnoreCase) || path.IndexOf("Microsoft.LockApp_",StringComparison.OrdinalIgnoreCase)>=0 || path.IndexOf("MicrosoftWindows.Client.CBS_",StringComparison.OrdinalIgnoreCase)>=0)return true;
+                var k=Key(path);DockApp a;
+                if(!all.TryGetValue(k,out a)){
+                    a=new DockApp{Key=k,Path=path,Name=Label(path),Icon=Image(path)};
+                    all.Add(k,a);added.Add(k);
+                }
+                a.Active|=h==fg;a.Windows.Add(h);
+            }catch{}
+            return true;
+        },IntPtr.Zero);
+        order=order.Where(k=>added.Contains(k)).Concat(added.Where(k=>!order.Contains(k))).ToList();
+        return Looks.data.order.Where(all.ContainsKey).Concat(sorted).Concat(order).Distinct().Select(k=>all[k]).ToList();
+    }
+}

@@ -1,0 +1,7 @@
+/src/SunnyDock.exe
+/payload.zip
+*.pdb
+*.user
+*.key
+*.log
+

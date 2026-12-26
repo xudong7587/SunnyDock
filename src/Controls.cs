@@ -1,0 +1,121 @@
+using System;
+using System.Collections.Generic;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Linq;
+
+public partial class Dock {
+ static Settings options;
+ public static void Configure(){Configure(0,null);}
+ public static void Configure(int tab,DockApp app){
+    if(options==null){options=new Settings();options.Closed+=delegate{options=null;};options.Show();}
+    options.WindowState=WindowState.Normal;options.Activate();options.Open(tab,app);
+ }
+ Popup commands;
+ void Menu(DockApp a){
+   shelf.Dismiss();
+   if(overflow!=null)overflow.IsOpen=false;
+   if(commands!=null)commands.IsOpen=false;
+   var items=new StackPanel();
+   items.Margin=new Thickness(5);var panel=new GlassPlate(16,true){Child=items,Margin=new Thickness(13),Effect=Shade(16,4,.24),Width=245};
+   commands=new Popup{PlacementTarget=this,Placement=PlacementMode.MousePoint,AllowsTransparency=true,StaysOpen=false,Child=panel,PopupAnimation=PopupAnimation.Fade};
+   Action<string,string,Action> item=(icon,s,fn)=>{
+     var box=new DockPanel();
+     var mark=Skin.Mark(icon,14,"#53647D");mark.Width=28;mark.Margin=new Thickness(0,0,5,0);box.Children.Add(mark);
+     var label=Skin.Label(s,13,"#243349");box.Children.Add(label);
+     var button=Skin.Hit(box,delegate{commands.IsOpen=false;Shell.Later(40,fn);},"#00FFFFFF","#DEE9FC",9);
+     button.Height=32;button.Padding=new Thickness(2,0,7,0);items.Children.Add(button);
+   };
+   Action line=delegate{items.Children.Add(new Border{Background=Skin.Brush("#DDE4EE"),Height=1,Margin=new Thickness(9,5,9,5)});};
+   if(a!=null){
+     foreach(var h in a.Windows.Take(8)){
+       var title=a.Title(h);item("\uE8A7",title.Length>0?title:a.Name,delegate{a.Activate(h);});
+     }
+     if(a.Windows.Count>0)line();
+     item("\uE710","打开新窗口",a.NewInstance);
+     item(a.Pinned?"\uE77A":"\uE718",a.Pinned?"取消固定":"固定到 Dock",delegate{a.TogglePin();Shell.Refresh();});
+     item("\uE790","更换图标…",delegate{Configure(1,a);});
+     if(a.Windows.Count>0)item("\uE8BB",a.Windows.Count==1?"关闭窗口":"关闭该应用的所有窗口",a.CloseWindows);
+     line();
+   }
+   item("\uE713","Dock 设置…",Configure);
+   if(a==null)item("\uE8A9","开始菜单设置…",delegate{Configure(4,null);});
+   if(a==null){item("\uE790","图标与主题",delegate{Configure(1,null);});item("\uE823","时钟和日历",delegate{Configure(2,null);});}
+   item("\uE790","本机主题工作室",delegate{LocalStudio.Show(a==null?"win":a.Key);});
+   if(a==null)item("\uE7F8","布局",delegate{Configure(3,null);});
+   item("\uE9D9","任务管理器",delegate{System.Diagnostics.Process.Start("taskmgr.exe");});
+   line();item("\uE7E8","退出并恢复系统任务栏",Shell.Quit);
+
+   commands.IsOpen=true;
+ }
+ Popup overflow;
+ static bool InPopupBounds(FrameworkElement item,Point screenPoint){
+    if(!item.IsVisible||PresentationSource.FromVisual(item)==null)return false;
+    var p=item.PointFromScreen(screenPoint);
+    return p.X>=0&&p.Y>=0&&p.X<=item.ActualWidth&&p.Y<=item.ActualHeight;
+ }
+ void HiddenIcons(){
+    if(overflow!=null&&overflow.IsOpen){overflow.IsOpen=false;return;}
+    var anchor=tiles.Find(t=>t.right=="up");
+    if(anchor==null||!anchor.slot.IsVisible)return;
+    var target=anchor.slot;
+    var popup=overflow=new Popup{StaysOpen=true,AllowsTransparency=true,PlacementTarget=target,Placement=PlacementMode.Top};
+    var list=DockTray.Hidden;
+    int cols=Math.Min(6,Math.Max(1,(int)Math.Ceiling(Math.Sqrt(list.Count*1.35))));
+    var grid=new UniformGrid{Columns=cols,Margin=new Thickness(9)};
+    var panel=new GlassPlate(Looks.Now.radius,true){Child=grid,Background=Brushes.Transparent,Opacity=0};
+    foreach(var entry in list){
+       var art=IconStore.Get(entry.Key);
+       var src=art??entry.Icon;
+       FrameworkElement glyph=src==null?Skin.Mark("\uECAA",24,"#606064"):Icon(src,art==null?32:34,entry.Name);
+       glyph.HorizontalAlignment=HorizontalAlignment.Center;glyph.VerticalAlignment=VerticalAlignment.Center;
+       // Keep the hit area fixed; only the original image scales on hover.
+       var b=new Grid{Width=46,Height=46,Background=Brushes.Transparent,ToolTip=entry.Name,Cursor=Cursors.Hand};
+       b.Children.Add(glyph);
+       var zoom=new ScaleTransform();glyph.RenderTransformOrigin=new Point(.5,.5);glyph.RenderTransform=zoom;
+       Action<double> scale=delegate(double value){
+          if(!SystemParameters.ClientAreaAnimation){zoom.ScaleX=zoom.ScaleY=value;return;}
+          var motion=new System.Windows.Media.Animation.DoubleAnimation(value,TimeSpan.FromMilliseconds(120)){DecelerationRatio=.85};
+          zoom.BeginAnimation(ScaleTransform.ScaleXProperty,motion);
+          zoom.BeginAnimation(ScaleTransform.ScaleYProperty,motion);
+       };
+       b.MouseEnter+=delegate{scale(1.13);};
+       b.MouseLeave+=delegate{scale(1);};
+       b.MouseUp+=delegate(object o,MouseButtonEventArgs e){
+          bool right=e.ChangedButton==MouseButton.Right;popup.IsOpen=false;
+          e.Handled=true;entry.Click(right);
+       };grid.Children.Add(b);
+    }
+    if(list.Count==0){var wait=Skin.Label("暂无隐藏图标",13);wait.Margin=new Thickness(10);grid.Children.Add(wait);}
+    double z=Math.Min(1.35,Math.Max(.88,k));
+    var host=new Border{Child=panel,Padding=new Thickness(12),LayoutTransform=new ScaleTransform(z,z)};
+    host.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+    popup.Child=host;
+    popup.HorizontalOffset=(target.ActualWidth*k-host.DesiredSize.Width)/2;
+    popup.VerticalOffset=-2;
+    // Do not capture the mouse. A repeated click must reach the chevron, and
+    // crossing the shadow between the two HWNDs must not close the popup.
+    var timer=new System.Windows.Threading.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(80)};
+    int away=0;
+    timer.Tick+=delegate{
+       if(!IsVisible||!target.IsVisible||!target.IsLoaded){popup.IsOpen=false;return;}
+       var cursor=System.Windows.Forms.Cursor.Position;
+       var point=new Point(cursor.X,cursor.Y);
+       if(InPopupBounds(host,point)||InPopupBounds(target,point)||host.IsMouseCaptureWithin)away=0;
+       else if(++away>=6)popup.IsOpen=false;
+    };
+    popup.Closed+=delegate{timer.Stop();if(overflow==popup)overflow=null;};
+    panel.Loaded+=delegate{
+       if(!popup.IsOpen||panel.ActualWidth<1||panel.ActualHeight<1)return;
+       if(!new LiveLens(panel).PaintPopup()){popup.IsOpen=false;return;}
+       panel.MaterialChanged+=delegate{if(panel.Background is ImageBrush)panel.Opacity=1;};
+       Shell.Later(320,delegate{if(popup.IsOpen)panel.Opacity=1;});
+       timer.Start();
+    };
+    popup.IsOpen=true;
+ }
+}
