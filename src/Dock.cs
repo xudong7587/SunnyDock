@@ -196,7 +196,7 @@ public partial class Dock:Window {
     }
  }
  internal bool CanSampleEdges {
-    get{return IsVisible&&!IsMouseOver&&!animating&&motion==null&&pressed==null&&!shelf.IsOpen&&!quick.IsOpen&&
+    get{return IsVisible&&!IsMouseOver&&!animating&&!minimizing&&motion==null&&pressed==null&&!shelf.IsOpen&&!quick.IsOpen&&
         (overflow==null||!overflow.IsOpen)&&(commands==null||!commands.IsOpen)&&!SunnyStart.IsOpen;}
  }
  void DismissPanels(){

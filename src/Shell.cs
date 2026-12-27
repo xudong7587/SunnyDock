@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 using Screen=System.Windows.Forms.Screen;
 using Forms=System.Windows.Forms;
 using System.Text;
-[assembly:System.Reflection.AssemblyVersion("1.1.19.0")]
+[assembly:System.Reflection.AssemblyVersion("1.1.22.0")]
 [assembly:System.Reflection.AssemblyTitle("SunnyDock")]
 [assembly:System.Reflection.AssemblyCompany("xudong7587")]
 
@@ -189,6 +189,8 @@ public static class Shell {
  }
  [STAThread] public static void Main(string[] args){
    if(StudioTesting){Environment.ExitCode=StudioTest.Run();return;}
+   string themeId;
+   if(!ThemeActivation.Parse(args,out themeId)){Environment.ExitCode=2;return;}
    var startup=Stopwatch.StartNew();
    Directory.CreateDirectory(Dir);
    const string stopName=@"Local\SunnyDock.Exit.2026";
@@ -203,6 +205,7 @@ public static class Shell {
    }
    bool created;mutex=new Mutex(true,@"Local\SunnyDock.Main.2026",out created);
    if(!created){
+      if(themeId!=null){Environment.ExitCode=ThemeActivation.Forward(themeId)?0:3;return;}
       if(args.Contains("/start"))try{using(var e=EventWaitHandle.OpenExisting(menuName)){e.Set();}}catch{}
       return;
    }
@@ -236,7 +239,12 @@ public static class Shell {
         if(dock!=null)dock.ToggleStart();
      }){Enabled=true};
      app.Exit+=delegate{startKey.Dispose();};
+     var minimize=new MinimizeMotion();
+     app.Exit+=delegate{minimize.Dispose();};
      Later(80,delegate{StartPrograms.Watch();StartCatalog.Snapshot();SunnyStart.Preload();});
+     var themes=new ThemeActivation(app.Dispatcher);
+     app.Exit+=delegate{themes.Dispose();};
+     if(themeId!=null)app.Startup+=async delegate{await themes.ApplyAsync(themeId);};
      app.Exit+=delegate{StartPrograms.Stop();};
      // Explorer may still be starting. Retry without briefly exposing its bar.
      Later(1600,UpdateTray);

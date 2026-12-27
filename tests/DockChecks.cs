@@ -28,14 +28,18 @@ internal static class DockChecks {
         try{
             switch(args[1]){
                 case "Optics":
+                    ThemeActivationChecks.Run(false);
                     Config();Preferences();StartShortcut();GeneratorChecks.Run();ThemeAliasChecks.Run();WallpaperChecks.Run();
-                    TrayPinChecks.Run();
+                    TrayPinChecks.Run();Dock.VerifyMinimizeFrames();
                     return OpticsCheck.Run();
                 case "Icons":return IconArtworkChecks.Run();
                 case "Catalog":return LocalCatalogCheck();
                 case "Capture":return CaptureCheck.Run();
                 case "Start":return StartCheck.Run();
                 case "Runtime":return RuntimeCheck.Run();
+                case "Minimize":return MinimizeMotionChecks.Run();
+                case "ThemeActivation":return ThemeActivationChecks.Run(false);
+                case "InstalledTheme":return ThemeActivationChecks.Run(true);
             }
             var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
             app.Startup+=async delegate{
@@ -198,6 +202,7 @@ internal static class DockChecks {
         dock.Show();dock.Position();dock.Populate();dock.UpdateLayout();
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         dock.VerifyLayout();
+        dock.VerifyMinimizeTarget();
         dock.CheckPinDrops();
         await dock.VerifyDockMotion();
         dock.Close();

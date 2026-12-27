@@ -205,6 +205,7 @@ public static class StudioApi {
     static async Task<object> Action(string route,Map d,byte[] bytes){
         switch(route){
             case "snapshot":return await Snapshot();
+            case "installedTheme":return Project(LocalStudio.InstalledTheme(Txt(d,"id")),true);
             case "focus":return new{id=GetFile(Txt(d,"key"))};
             case "state":WriteState(bytes);return new{};
             case "stage":return Stage(Txt(d,"png"));

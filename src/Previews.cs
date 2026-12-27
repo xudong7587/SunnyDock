@@ -14,14 +14,6 @@ using System.Windows.Threading;
 // directly. No screenshots, window activation or restoring minimized apps.
 public class PreviewShelf {
     [StructLayout(LayoutKind.Sequential)] struct Box {public int left,top,right,bottom;}
-    [StructLayout(LayoutKind.Sequential)] struct Extent {public int w,h;}
-    [StructLayout(LayoutKind.Sequential)] struct Properties {
-        public int flags; public Box dest,source; public byte opacity; public int visible,client;
-    }
-    [DllImport("dwmapi")] static extern int DwmRegisterThumbnail(IntPtr dst,IntPtr src,out IntPtr thumb);
-    [DllImport("dwmapi")] static extern int DwmQueryThumbnailSourceSize(IntPtr thumb,out Extent size);
-    [DllImport("dwmapi")] static extern int DwmUpdateThumbnailProperties(IntPtr thumb,ref Properties props);
-    [DllImport("dwmapi")] static extern int DwmUnregisterThumbnail(IntPtr thumb);
     [DllImport("dwmapi")] static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int value,int bytes);
         [DllImport("user32")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32")] static extern bool IsIconic(IntPtr h);
@@ -30,14 +22,15 @@ public class PreviewShelf {
 [DllImport("user32")] static extern bool GetWindowRect(IntPtr h,out Box box);
     class Card {
         public Window view;
-        public IntPtr source,thumb;
+        public IntPtr source;
+        public WindowThumbnail thumb;
         public int pid;
         public Action activate,remove;
         public Action<int> scroll;
         public bool Valid {get{int id;return IsWindowVisible(source)&&GetWindowThreadProcessId(source,out id)!=0&&id==pid;}}
         public void Release(){
-            if(thumb!=IntPtr.Zero)DwmUnregisterThumbnail(thumb);
-            thumb=IntPtr.Zero;
+            if(thumb!=null)thumb.Dispose();
+            thumb=null;
         }
     }
     readonly Dock owner;
@@ -176,12 +169,10 @@ public class PreviewShelf {
                     FontSize=11,Foreground=Brushes.White,TextAlignment=TextAlignment.Center,Margin=new Thickness(0,5,0,0)});
                 w.Content=fallback;
                 var handle=new WindowInteropHelper(w).EnsureHandle();
-                Extent size=new Extent();
-                if(!c.Valid||DwmRegisterThumbnail(handle,h,out c.thumb)!=0||DwmQueryThumbnailSourceSize(c.thumb,out size)!=0||size.w<32||size.h<24){
-                    c.Release();size.w=168;size.h=96;
-                }
-                double ratio=Math.Min(capW/size.w,capH/size.h);
-                double width=Math.Max(12,Math.Round(size.w*ratio)),height=Math.Max(12,Math.Round(size.h*ratio));
+                if(c.Valid)c.thumb=WindowThumbnail.Open(handle,h);
+                var size=c.thumb!=null?c.thumb.Size:new System.Drawing.Size(168,96);
+                double ratio=Math.Min(capW/size.Width,capH/size.Height);
+                double width=Math.Max(12,Math.Round(size.Width*ratio)),height=Math.Max(12,Math.Round(size.Height*ratio));
                 w.Width=width;w.Height=height;
                 w.Left=Math.Round(Math.Max(b.Left/sx+12,Math.Min(b.Right/sx-width-12,point.X/sx-width/2)));
                 w.Top=Math.Round(bottom-height);bottom=w.Top-9;
@@ -199,12 +190,10 @@ public class PreviewShelf {
                 w.Tag=c;
                 w.Show();
                 if(ticket!=revision)return;
-                if(c.thumb!=IntPtr.Zero){
+                if(c.thumb!=null){
                     Box bounds;
                     if(GetWindowRect(handle,out bounds)){
-                        var props=new Properties{flags=1|4|8|16,visible=1,opacity=255,
-                            dest=new Box{right=bounds.right-bounds.left,bottom=bounds.bottom-bounds.top}};
-                        if(DwmUpdateThumbnailProperties(c.thumb,ref props)!=0)c.Release();
+                        if(!c.thumb.Draw(new System.Drawing.Rectangle(0,0,bounds.right-bounds.left,bounds.bottom-bounds.top),255))c.Release();
                         else if(!IsIconic(h))fallback.Visibility=Visibility.Hidden;
                     }
                 }

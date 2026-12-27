@@ -29,13 +29,20 @@ public class DockApp {
     public void Activate(IntPtr h){
         if(!IsWindow(h))return;
         Dock.ResumeSettings(h);
-        if(IsIconic(h)) ShowWindowAsync(h,9);
-        SetForegroundWindow(h);
+        if(IsIconic(h)&&MinimizeMotion.TryRestore(h))return;
+        ActivateWindow(h);
+    }
+    internal static void ActivateWindow(IntPtr h){
+        if(!IsWindow(h))return;
+        if(IsIconic(h))ShowWindowAsync(h,Shell.StudioTesting?4:9);
+        if(!Shell.StudioTesting)SetForegroundWindow(h);
     }
     public void Click(){
         Windows.RemoveAll(h=>!IsWindow(h));
         if(Windows.Count==0)NewInstance();
-        else if(Active && Windows.Count==1 && !IsIconic(Windows[0])&&!Dock.ResumeSettings(Windows[0]))ShowWindowAsync(Windows[0],6);
+        else if(Active && Windows.Count==1 && !IsIconic(Windows[0])&&!Dock.ResumeSettings(Windows[0])){
+            if(!MinimizeMotion.TryMinimize(Windows[0]))ShowWindowAsync(Windows[0],6);
+        }
         else Activate(Windows[Active && Windows.Count>1 ? Windows.Count-1 : 0]);
     }
     public void NewInstance(){

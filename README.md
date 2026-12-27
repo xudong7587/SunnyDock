@@ -1,8 +1,21 @@
-# SunnyDock 1.1.19
+# SunnyDock 1.1.22
 
 适用于 Windows 11 x64 的桌面 Dock。支持悬停放大、窗口预览、拖动排序、托盘、时钟、日历和自定义开始菜单。
 
-[官网](https://dunn.fun/sunnydock/) · **[下载 Windows x64 安装包](https://github.com/xudong7587/SunnyDock/releases/download/v1.1.19/SunnyDock-Setup-x64.exe)** · [SHA-256 校验值](release/SHA256SUMS.txt) · [图标使用说明](icons/LICENSE.txt)
+[官网](https://dunn.fun/sunnydock/) · **[下载已发布的 Windows x64 安装包](https://github.com/xudong7587/SunnyDock/releases/latest/download/SunnyDock-Setup-x64.exe)** · [已发布版本的 SHA-256 校验值](https://github.com/xudong7587/SunnyDock/releases/latest/download/SHA256SUMS.txt) · [图标使用说明](icons/LICENSE.txt)
+
+## 1.1.22 更新
+
+- **窗口收放**　点击 Dock 收起窗口时，窗口下沿先动，两侧向图标收拢。恢复时沿原路放大，等真实窗口的位置稳定后再淡出过渡画面，减少交接时的闪烁。中途再点可以反向展开，连续选择不同窗口时以最后一次选择为准。
+- **独立主题**　[下载「柔光玻璃」](https://dunn.fun/sunnydock/#soft-glass)，包含 196 张图标和 207 条匹配规则。先安装 SunnyDock，运行主题包后选「安装并应用」即可切换。选「加入主题库」可保留当前外观，之后在「设置 → 图标 → 本机主题」中手动应用。同名主题内容不同时另存副本。[主题包构建说明](theme-pack/README.md)
+
+### 1.1.21
+
+点击 Dock 上已最小化的应用，窗口会从图标沿原路放大。缩小到一半时再点，窗口会从当前位置展开。两个方向都跟随 Windows 桌面合成器的刷新节奏，动画结束后停止请求新帧。通过 Alt+Tab 等系统操作还原窗口时，保留系统动效。
+
+### 1.1.20
+
+最小化窗口时，整个窗口会沿弧线缩进所在屏幕上对应的 Dock 图标。点击 Dock 图标、窗口最小化按钮或使用快捷键均可触发，通过系统还原时会立即停止缩小。未启用 Dock 的屏幕、无法预览的窗口和关闭系统动画时沿用 Windows 原有行为。
 
 ## 1.1.19 更新
 
@@ -75,7 +88,7 @@ Dock 透过玻璃直接显示实时桌面。用于边缘反光和分隔线自动
 
 使用 Windows 11 x64、.NET Framework 4.8 和 Windows PowerShell 5.1，在仓库根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\package.ps1`。编译后安装包位于 `release`。构建过程会校验 WebView2 SDK 1.0.2792.45 的三份运行库。图标是独立数据，程序可在没有这套图标的情况下运行。
 
-运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1 -OpticsOnly` 可验证边缘定位、静态跳帧、预览复用、主题匹配、设置迁移、多屏选择、小组件开关和模拟用量数据。该模式使用隔离的临时配置，不启动 Dock、不取景、不登录。界面测试使用合成的背景像素。可选的 `-Catalog` 只读统计本机开始菜单和附带主题的匹配情况。`-Runtime` 测试会读取当前应用和托盘列表。
+运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run.ps1 -OpticsOnly` 可验证边缘定位、静态跳帧、预览复用、主题匹配、设置迁移、多屏选择、小组件开关和模拟用量数据。该模式使用隔离的临时配置，不启动 Dock、不取景、不登录。界面测试使用合成的背景像素。`-Minimize` 会打开一个小型测试窗口，验证最小化、还原与资源释放。可选的 `-Catalog` 只读统计本机开始菜单和附带主题的匹配情况。`-Runtime` 测试会读取当前应用和托盘列表。
 
 运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\RunStudio.ps1` 可使用 Node.js 和 WebView2 离线验证工作室的筛选、生成队列、托盘匹配和选图流程。
 

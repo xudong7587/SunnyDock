@@ -449,6 +449,14 @@ window.chrome?.webview?.addEventListener('message',async e=>{
   if(!key||key==='win'||key==='start')return;
   try{
     await (dockBoot??=dockInit());
+    if(key.startsWith('installed-theme:')){
+      const t=await dockNative('installedTheme',{id:key.slice('installed-theme:'.length)});
+      dockSnap.themes=[t,...dockSnap.themes.filter(v=>v.id!==t.id)];
+      for(const a of dockSnap.items)if(t.icons[a.id])a.applied=a.master=t.icons[a.id];
+      dockRevision++;
+      if(stopGallery)await themes();
+      return;
+    }
     const {id}=await dockNative('focus',{key});
     if(!id)return;
     if(!document.querySelector('.sun-page')){generationMode='whole';await generate()}
