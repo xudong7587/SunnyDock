@@ -170,7 +170,14 @@ public static partial class DockApps {
         Init();
         if(File.Exists(path)||Directory.Exists(path))ChangePin(PinKey(path),path,true);
     }
-    static string ProcessPath(int pid){
+    // Share metadata across windows of the same application only while
+    // enumerating. A later scan must handle PID reuse and changed app IDs.
+    static string ProcessPath(Dictionary<int,string> paths,int pid){
+        string path;
+        if(!paths.TryGetValue(pid,out path))paths[pid]=path=ReadProcessPath(pid);
+        return path;
+    }
+    static string ReadProcessPath(int pid){
         IntPtr handle=OpenProcess(4096,false,pid);
         if(handle==IntPtr.Zero)return null;
         try{
@@ -207,6 +214,17 @@ public static partial class DockApps {
     static Dispatcher worker;
     static bool scanning;
     static Action<List<DockApp>> pending;
+    internal static bool SameApplications(List<DockApp> current,List<DockApp> next){
+        if(current.Count!=next.Count)return false;
+        for(int i=0;i<current.Count;i++){
+            var a=current[i];var b=next[i];
+            if(a.Key!=b.Key||a.Path!=b.Path||a.Name!=b.Name||a.Pinned!=b.Pinned||
+                a.Active!=b.Active||a.Icon!=b.Icon||a.Program!=b.Program||
+                a.Windows.Count!=b.Windows.Count)return false;
+            for(int j=0;j<a.Windows.Count;j++)if(a.Windows[j]!=b.Windows[j])return false;
+        }
+        return true;
+    }
     // Our own window can reserve or release its slot without waiting for
     // the shell scan. Never remove a pin, a studio or a second window.
     internal static void SettingsChanged(IntPtr window,bool opening){
@@ -295,6 +313,8 @@ public static partial class DockApps {
                 ownApp.Active|=studio==fg;ownApp.Windows.Add(studio);
             }
         }
+        var paths=new Dictionary<int,string>();
+        var cls=new StringBuilder(128);
         EnumWindows(delegate(IntPtr h,IntPtr param){
             try{
                 if(!IsWindowVisible(h))return true;
@@ -303,18 +323,18 @@ public static partial class DockApps {
                 int ex=GetWindowLongW(h,-20);
                 if((ex&0x40000)==0 && ((ex&0x08000080)!=0 || GetWindow(h,4)!=IntPtr.Zero || GetWindowTextLength(h)==0))return true;
                 if(DwmGetWindowAttribute(h,14,out cloak,4)==0 && cloak!=0)return true;
-                var cls=new StringBuilder(128); GetClassName(h,cls,128);
+                cls.Clear();GetClassName(h,cls,128);
                 switch(cls.ToString()){
                     case "Progman":case "WorkerW":case "Shell_TrayWnd":case "Shell_SecondaryTrayWnd":case "Windows.UI.Core.CoreWindow":case "#32768":return true;
                 }
-                var path=ProcessPath(pid);if(String.IsNullOrEmpty(path))return true;
+                var path=ProcessPath(paths,pid);if(String.IsNullOrEmpty(path))return true;
                 if(path.EndsWith("\\ApplicationFrameHost.exe",StringComparison.OrdinalIgnoreCase)){
                     string inner=null;
                     EnumChildWindows(h,delegate(IntPtr child,IntPtr ignored){
                        int sub; GetWindowThreadProcessId(child,out sub);
                        if(sub==pid||sub==0)return true;
                        var childClass=new StringBuilder(128);GetClassName(child,childClass,128);
-                       if(childClass.ToString()=="Windows.UI.Core.CoreWindow")inner=ProcessPath(sub);
+                       if(childClass.ToString()=="Windows.UI.Core.CoreWindow")inner=ProcessPath(paths,sub);
                        return inner==null;
                     },IntPtr.Zero);
                     if(String.IsNullOrEmpty(inner))return true;

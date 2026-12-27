@@ -12,8 +12,8 @@ internal sealed partial class MinimizeMotion:IDisposable {
     partial void TraceFrame();
     partial void ReportFrames();
     internal bool Restoring {get;private set;}
-    const int Start=0x16,Restore=0x17,Duration=440,MaxEventAge=48;
-    const int NativeTail=205,Blend=55;
+    const int Start=0x16,Restore=0x17,Duration=440,MaxEventAge=28;
+    const int NativeTail=210,Blend=64;
     const int NoActivate=0x08000000,NoRedirectionBitmap=0x00200000,ToolWindow=0x80,Transparent=0x20,Topmost=8;
     const uint Popup=0x80000000,OwnerDraw=0x0d;
     [StructLayout(LayoutKind.Sequential)]
@@ -27,12 +27,15 @@ internal sealed partial class MinimizeMotion:IDisposable {
     [DllImport("user32")] static extern IntPtr SetWinEventHook(int first,int last,IntPtr module,WinEvent callback,uint pid,uint thread,uint flags);
     [DllImport("user32")] static extern bool UnhookWinEvent(IntPtr hook);
     [DllImport("kernel32")] static extern uint GetCurrentProcessId();
+    [DllImport("kernel32")] static extern uint GetCurrentThreadId();
     [DllImport("user32")] static extern bool IsIconic(IntPtr window);
     [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern IntPtr GetLastActivePopup(IntPtr window);
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window,out uint pid);
     [DllImport("user32")] static extern bool GetWindowPlacement(IntPtr window,ref Placement placement);
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr window,out Box box);
     [DllImport("user32")] static extern int GetWindowLongW(IntPtr window,int index);
+    [DllImport("user32")] static extern IntPtr SetWindowLongPtrW(IntPtr window,int index,IntPtr value);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr CreateWindowExW(int ex,string cls,string name,uint style,
         int x,int y,int width,int height,IntPtr parent,IntPtr menu,IntPtr instance,IntPtr arg);
     [DllImport("user32")] static extern bool ShowWindow(IntPtr window,int command);
@@ -44,14 +47,13 @@ internal sealed partial class MinimizeMotion:IDisposable {
     readonly Dispatcher ui=Dispatcher.CurrentDispatcher;
     readonly Stopwatch clock=new Stopwatch();
     readonly DispatcherTimer timeout=new DispatcherTimer();
-    readonly DispatcherTimer retry=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(16)};
     IntPtr hook,host;
     WindowThumbnail image;
     WindowFrameClock frames;
     static MinimizeMotion current;
     IntPtr previousFocus;
     uint process;
-    bool committed,preparing,minimizeSent;
+    bool committed,preparing,minimizeSent,focusChecked,retiring,raised;
     double position,from,committedAt,blendAt,lastTick,travel;
     int stable;
     Rectangle actual;
@@ -67,7 +69,6 @@ internal sealed partial class MinimizeMotion:IDisposable {
         current=this;
         callback=OnWindow;
         timeout.Tick+=delegate{Finish();};
-        retry.Tick+=delegate{retry.Stop();BeginPending();};
         hook=SetWinEventHook(Start,Restore,IntPtr.Zero,callback,Shell.StudioTesting?GetCurrentProcessId():0,0,0);
         if(hook==IntPtr.Zero)Shell.Log("Minimize animation unavailable");
     }
@@ -75,19 +76,23 @@ internal sealed partial class MinimizeMotion:IDisposable {
         if(hook==IntPtr.Zero||window==IntPtr.Zero||obj!=0||child!=0||Shell.Quitting||ui.HasShutdownStarted)return;
         try{
             if(kind==Restore){
-                if(window==pending){pending=IntPtr.Zero;retry.Stop();}
-                if(window==Source&&!committed)Stop();
+                if(window==pending)pending=IntPtr.Zero;
+                if(window==Source){
+                    if(!committed||!CanKeepFrame(GetForegroundWindow()))Stop();
+                    else KeepAbove();
+                }
                 return;
             }
             if(window==Source){
                 if(!committed)return;
                 Stop();
             }
-            // Collapse a batch of shell events (e.g. Show Desktop). At most
-            // one thumbnail and one short-lived destination are ever active.
+            // OUTOFCONTEXT delivers on the installing thread. Prime a title
+            // bar minimize immediately, without another dispatcher turn.
             pending=window;requested=time;
             if(queued)return;
-            retry.Stop();queued=true;
+            if(!Playing&&ui.CheckAccess()){BeginPending();return;}
+            queued=true;
             ui.BeginInvoke(DispatcherPriority.Normal,new Action(BeginPending));
         }catch(InvalidOperationException){pending=IntPtr.Zero;queued=false;}
     }
@@ -110,7 +115,7 @@ internal sealed partial class MinimizeMotion:IDisposable {
         var motion=current;
         if(motion==null||Shell.Quitting||!motion.ui.CheckAccess()||motion.ui.HasShutdownStarted)return false;
         try{
-            motion.pending=IntPtr.Zero;motion.retry.Stop();
+            motion.pending=IntPtr.Zero;
             if(motion.Source==window&&motion.Restoring==restore)return true;
             return motion.Begin(window,restore,!restore);
         }catch(Exception ex){motion.Stop();Shell.Log("Window request: "+ex.GetType().Name);return false;}
@@ -122,11 +127,8 @@ internal sealed partial class MinimizeMotion:IDisposable {
         Rectangle icon;
         foreach(var view in Shell.views){
             if(view.screen.DeviceName!=screen.DeviceName||!view.MinimizeTarget(window,out icon))continue;
-            if(!prepare&&!IsIconic(window)){
-                // Some applications signal MINIMIZESTART before the state change.
-                if(!restore){pending=window;retry.Start();}
-                return false;
-            }
+            if(restore&&!IsIconic(window))return false;
+            bool early=!restore&&!prepare&&!IsIconic(window);
             bool reverse=restore&&window==Source&&dock==view&&Playing;
             if(!reverse){
                 // A newer activation supersedes an uncommitted restore. Do
@@ -139,11 +141,13 @@ internal sealed partial class MinimizeMotion:IDisposable {
                 if(GetWindowThreadProcessId(window,out process)==0||!OpenImage(screen)){Stop();return false;}
             }else{
                 // Keep the running thumbnail at its last presented size.
+                CancelCopy();
                 ReportFrames();
             }
             Restoring=restore;
-            preparing=prepare;
-            minimizeSent=false;
+            holdAttempted=focusChecked=retiring=raised=false;
+            preparing=prepare||early;
+            minimizeSent=early; // external request, never send a second one
             travel=lastTick=0;
             previousFocus=restore?GetForegroundWindow():IntPtr.Zero;
             launchIcon=icon;
@@ -152,6 +156,7 @@ internal sealed partial class MinimizeMotion:IDisposable {
                 if(!Draw(icon,from)){Stop();return false;}
                 ShowWindow(host,8);
                 frames=new WindowFrameClock(ui,Render,Finish);
+                if(prepare)frames.AfterPresent();
             }
             clock.Restart();
             timeout.Stop();
@@ -182,6 +187,10 @@ internal sealed partial class MinimizeMotion:IDisposable {
         if(Math.Abs(surface.Width-work.Width)<=32&&Math.Abs(surface.Height-work.Height)<=32&&
             (Math.Abs(normal.Width-surface.Width)>32||Math.Abs(normal.Height-surface.Height)>32))
             return work;
+        // Minimized HWNDs may report a different bottom resize border
+        // than the original. The composited image still has its true size.
+        if(Math.Abs(surface.Width-normal.Width)<=32&&Math.Abs(surface.Height-normal.Height)<=32)
+            return new Rectangle(normal.Location,surface);
         return normal;
     }
     static Rectangle BeforeMinimize(IntPtr window,Screen screen,Size surface){
@@ -190,6 +199,8 @@ internal sealed partial class MinimizeMotion:IDisposable {
         var placement=new Placement{size=Marshal.SizeOf(typeof(Placement))};
         if(!GetWindowPlacement(window,ref placement))return Rectangle.Empty;
         var work=screen.WorkingArea;
+        if(Math.Abs(surface.Width-screen.Bounds.Width)<=32&&Math.Abs(surface.Height-screen.Bounds.Height)<=32&&
+            Math.Abs(surface.Height-screen.Bounds.Height)<Math.Abs(surface.Height-work.Height))return screen.Bounds;
         if((placement.flags&2)!=0)return work;
         var rect=placement.normal.Rect;
         if((GetWindowLongW(window,-20)&ToolWindow)==0)
@@ -205,20 +216,55 @@ internal sealed partial class MinimizeMotion:IDisposable {
         }
         return SourceBounds(rect,work,surface);
     }
-    bool CommitRestore(){
+    bool CanRestore(){
         // Do not steal focus back from a newer user action, or activate a
         // different window if the source closed and Windows recycled its HWND.
         uint pid;
         var focus=GetForegroundWindow();
-        if(Shell.Quitting||!Shell.IsWindowVisible(Source)||!IsIconic(Source)||
-            GetWindowThreadProcessId(Source,out pid)==0||pid!=process||
-            (focus!=IntPtr.Zero&&focus!=previousFocus&&focus!=Source))return false;
+        return !Shell.Quitting&&Shell.IsWindowVisible(Source)&&IsIconic(Source)&&
+            GetWindowThreadProcessId(Source,out pid)!=0&&pid==process&&
+            (focus==IntPtr.Zero||focus==previousFocus||focus==Source);
+    }
+    bool CommitRestore(bool fallback){
+        if(!CanRestore())return false;
         committed=true;
-        committedAt=clock.Elapsed.TotalMilliseconds;
+        hadFocus=false;
         blendAt=0;
         stable=0;
         actual=Rectangle.Empty;
-        DockApp.ActivateWindow(Source);
+        if(fallback){DockApp.ActivateWindow(Source);return true;}
+        // SW_RESTORE already requests activation. A second request while
+        // the window is still iconic can race its native transition.
+        int command=Shell.StudioTesting?4:9;
+        uint pid;
+        if(GetWindowThreadProcessId(Source,out pid)==GetCurrentThreadId()){
+            // A window on this dispatcher can repaint as soon as we return
+            // to the message loop. Restore and order it in one dispatcher turn.
+            // Order our non-activating popup above the first repaint. Never
+            // link input queues to another process or change its window.
+            const int Owner=-8;
+            var surface=host;
+            var owner=SetWindowLongPtrW(surface,Owner,Source);
+            try{ShowWindow(Source,command);}
+            finally{if(host==surface)SetWindowLongPtrW(surface,Owner,owner);}
+            if(committed&&CanKeepFrame(GetForegroundWindow()))KeepAbove();
+            return true;
+        }
+        if(!Shell.ShowWindowAsync(Source,command)){
+            DockApp.ActivateWindow(Source);
+            return false;
+        }
+        // A topmost window can become visible between the posted restore
+        // message and the next compositor tick. Check once after Windows
+        // dispatches the message, without blocking on the application's UI.
+        if((GetWindowLongW(Source,-20)&Topmost)!=0){
+            var active=frames;
+            ui.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
+                if(active!=frames||!committed||retiring)return;
+                if(!CanKeepFrame(GetForegroundWindow())){Stop();return;}
+                CheckTopmostSource();
+            }));
+        }
         return true;
     }
     bool SendMinimize(){
@@ -230,34 +276,54 @@ internal sealed partial class MinimizeMotion:IDisposable {
     void Finish(){
         // A lost target or a failed compositor must not eat the user's click.
         try{
-            if(Restoring&&!committed)CommitRestore();
+            if(Restoring&&!committed)CommitRestore(true);
             if(preparing&&!minimizeSent&&!IsIconic(Source))SendMinimize();
         }
         finally{Stop();}
     }
     void Reveal(double elapsed){
-        // SW_RESTORE is asynchronous. Keep the full, opaque thumbnail in
-        // place until there is a real window behind it, at stable bounds.
+        // Count from the actual unpark, not the time SW_RESTORE was sent.
         Box box;
+        var focus=GetForegroundWindow();
+        if(retiring){if(!frames.Pending)Stop();return;}
+        if(!CanKeepFrame(focus)){Stop();return;}
         if(IsIconic(Source)||DwmGetWindowAttribute(Source,9,out box,16)!=0||box.right<=box.left||box.bottom<=box.top){
-            stable=0;
+            stable=0;blendAt=0;
             return;
         }
+        if(!focusChecked){
+            focusChecked=true;
+            uint pid;
+            if(!Shell.StudioTesting&&focus!=Source&&(focus==IntPtr.Zero||focus==previousFocus)&&
+                GetWindowThreadProcessId(Source,out pid)!=0&&pid==process)Shell.SetForegroundWindow(Source);
+            KeepAbove();
+        }else CheckTopmostSource();
         var bounds=box.Rect;
-        if(bounds==actual)stable++;
-        else{actual=bounds;stable=1;}
+        if(bounds==actual&&stable>0)stable++;
+        else{
+            actual=bounds;stable=1;
+            if(blendAt==0)committedAt=elapsed;
+        }
+        // A non-iconic HWND with correct bounds can still be behind the
+        // previously active window. Check stacking before revealing it.
+        if(!Shell.StudioTesting&&focus!=Source&&focus==previousFocus&&stable>=2&&!raised){
+            uint pid;
+            if(GetWindowThreadProcessId(Source,out pid)!=0&&pid==process&&GetLastActivePopup(Source)==Source){
+                // HWND_TOP, async, no move, resize, activation or owner reorder.
+                SetWindowPos(Source,IntPtr.Zero,0,0,0,0,0x4213);
+            }
+            raised=true;
+        }
         if(stable<2||elapsed-committedAt<NativeTail)return;
         if(blendAt==0)blendAt=elapsed;
-        double t=(elapsed-blendAt)/Blend;
-        if(t>=1){Stop();return;}
-        // A snapped window may settle a few pixels away from its saved
-        // placement. Converge while fading instead of snapping on removal.
+        double t=Math.Min(1,(elapsed-blendAt)/Blend);
         t=t*t*(3-2*t);
-        var rect=new Rectangle(origin.X+(int)Math.Round((actual.X-origin.X)*t)-area.Left,
-            origin.Y+(int)Math.Round((actual.Y-origin.Y)*t)-area.Top,
-            origin.Width+(int)Math.Round((actual.Width-origin.Width)*t),
-            origin.Height+(int)Math.Round((actual.Height-origin.Height)*t));
-        if(!image.Draw(rect,(byte)Math.Round(255*(1-t))))Stop();
+        // The final frame also contains stationary background pixels.
+        // Only change opacity, even if the real window has been re-snapped.
+        var rect=restoreFrame;
+        if(rect.IsEmpty){rect=origin;rect.Offset(-area.Left,-area.Top);}
+        if(!image.Draw(rect,(byte)Math.Round(255*(1-t)))){Stop();return;}
+        if(t>=1){retiring=true;frames.AfterPresent();}
     }
     void Render(){
         try{
@@ -272,12 +338,13 @@ internal sealed partial class MinimizeMotion:IDisposable {
                 // parked. The first compositor tick primes the overlay.
                 if(!IsIconic(Source)){
                     if(!minimizeSent){
-                        if(elapsed<9)return;
+                        if(!ReadyForHandoff())return;
                         if(!SendMinimize()){Stop();return;}
                     }
-                    if(elapsed>180)Stop();
+                    if(elapsed>260)Stop();
                     return;
                 }
+                CancelCopy();
                 preparing=false;
                 lastTick=elapsed;
             }else if(!IsIconic(Source)){Stop();return;}
@@ -287,9 +354,14 @@ internal sealed partial class MinimizeMotion:IDisposable {
             lastTick=elapsed;
             double progress=travel/Duration;
             if(Restoring){
-                // Only restore underneath a previously submitted full frame.
-                if(position==0){if(!CommitRestore())Stop();return;}
-                if(!Draw(launchIcon,Math.Max(0,from-progress)))Finish();
+                if(position==0){
+                    if(!CanRestore()){Stop();return;}
+                    if(!ReadyForHandoff())return;
+                    if(!CommitRestore(false))Stop();
+                    return;
+                }
+                if(!Draw(launchIcon,Math.Max(0,from-progress))){Finish();return;}
+                if(position==0)frames.AfterPresent();
             }else{
                 Rectangle icon;
                 if(progress>=1){Stop();return;}
@@ -311,10 +383,14 @@ internal sealed partial class MinimizeMotion:IDisposable {
     void Stop(){
         ReportFrames();
         timeout.Stop();
+        CancelCopy();
         if(frames!=null){frames.Dispose();frames=null;}
         clock.Reset();
         if(image!=null){image.Dispose();image=null;}
+        ReleasePrevious();
+        restoreFrame=Rectangle.Empty;
         if(host!=IntPtr.Zero){DestroyWindow(host);host=IntPtr.Zero;}
+        if(backing!=IntPtr.Zero){DestroyWindow(backing);backing=IntPtr.Zero;}
         if(dock!=null)dock.SetMinimizing(false);
         dock=null;Source=IntPtr.Zero;CurrentFrame=Rectangle.Empty;
         Restoring=committed=preparing=minimizeSent=false;
@@ -322,7 +398,7 @@ internal sealed partial class MinimizeMotion:IDisposable {
     public void Dispose(){
         if(current==this)current=null;
         if(hook!=IntPtr.Zero){UnhookWinEvent(hook);hook=IntPtr.Zero;}
-        retry.Stop();pending=IntPtr.Zero;
+        pending=IntPtr.Zero;
         Stop();
         GC.KeepAlive(callback);
     }

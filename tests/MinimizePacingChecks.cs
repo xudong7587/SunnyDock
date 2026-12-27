@@ -6,6 +6,14 @@ using System.Linq;
 // Count actual compositor submissions instead of sampling from a timer,
 // whose resolution is often much lower than the monitor refresh rate.
 internal sealed partial class MinimizeMotion {
+    internal System.Drawing.Rectangle FullFrame {get{return origin;}}
+    internal bool HasRestoreFrame {get{return !restoreFrame.IsEmpty&&backing!=IntPtr.Zero&&previousBacking==IntPtr.Zero;}}
+    internal Action<IntPtr> OnNextCopy;
+    partial void CopySubmitted(IntPtr handle){
+        var observe=OnNextCopy;
+        OnNextCopy=null;
+        if(observe!=null)ui.BeginInvoke(System.Windows.Threading.DispatcherPriority.Send,observe,handle);
+    }
     readonly List<long> times=new List<long>(160);
     partial void TraceFrame(){times.Add(Stopwatch.GetTimestamp());}
     partial void ReportFrames(){

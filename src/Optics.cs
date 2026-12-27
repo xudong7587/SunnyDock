@@ -39,6 +39,30 @@ public static partial class Glass {
                 return (Optics)snapshotMap.MemberwiseClone();
             }
         }
+        static readonly DesktopFrame.PixelSlot menuInput=new DesktopFrame.PixelSlot();
+        static readonly DesktopFrame.PixelSlot menuOutput=new DesktopFrame.PixelSlot();
+        internal bool RenderMenu(int[] raw,int columns,int rows){
+            // A one-shot snapshot never compares its input with a later frame.
+            // The four blur passes can alternate between just two buffers:
+            // both finish before the final colour transform writes the output.
+            if(key!=null){
+                if(input!=null)throw new InvalidOperationException("Snapshot already rendered");
+                input=menuInput.Take(w*h);
+                pixels=menuOutput.Take(w*h);
+                work=input;scratch=pixels;
+            }
+            return Render(raw,columns,rows);
+        }
+        internal void ReleaseMenuPixels(){
+            if(key==null){
+                // Only the settings preview keeps private blur buffers.
+                if(work!=null)Array.Clear(work,0,work.Length);
+                if(scratch!=null)Array.Clear(scratch,0,scratch.Length);
+            }
+            menuInput.Return(input);menuOutput.Return(pixels);
+            input=work=scratch=pixels=null;
+            fresh=true;
+        }
         // A settings preview owns a private map. Overwrite the rays in place
         // as a slider moves, leaving the normal menu's warm map unchanged.
         internal void Remap(Finish f,int mode){

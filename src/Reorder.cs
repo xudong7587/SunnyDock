@@ -13,11 +13,12 @@ public partial class Dock {
  double initial;
  int from,to;
  bool dragging;
- System.Collections.Generic.List<Tile> DragGroup(Tile t){
-   return tiles.Where(a=>t.right!=null?a.right!=null:a.app!=null).ToList();
- }
+ System.Collections.Generic.List<Tile> dragGroup;
  static void Slide(TranslateTransform tx,double x){
    double old=tx.X;
+   // Crossing another slot must not restart a neighbour already sliding
+   // to this destination. Its base value is the destination, not its pose.
+   if(tx.HasAnimatedProperties?(double)tx.GetAnimationBaseValue(TranslateTransform.XProperty)==x:old==x)return;
    tx.BeginAnimation(TranslateTransform.XProperty,null);
    tx.X=x;
    if(SystemParameters.ClientAreaAnimation&&Math.Abs(old-x)>.1)
@@ -37,7 +38,6 @@ public partial class Dock {
       if(!t.slot.CaptureMouse())return;
       startPress=start?SunnyStart.StartButtonPress(this):null;
       pressed=t;pressedAt=e.GetPosition(canvas);initial=t.offset.X;dragging=false;
-      from=to=movable?DragGroup(t).IndexOf(t):-1;
       t.icon.Opacity=.76;e.Handled=true;
    };
    t.slot.MouseMove+=delegate(object o,MouseEventArgs e){
@@ -46,20 +46,25 @@ public partial class Dock {
       if(!movable)return;
       double dx=e.GetPosition(canvas).X-pressedAt.X;
       if(!dragging&&Math.Abs(dx)<SystemParameters.MinimumHorizontalDragDistance)return;
-      var apps=DragGroup(t);
       bool start=!dragging;
       if(start){
+         // Populate defers changes until End. Keep this one ordered group
+         // for the whole gesture, including the final commit.
+         dragGroup=tiles.Where(a=>t.right!=null?a.right!=null:a.app!=null).ToList();
+         from=to=dragGroup.IndexOf(t);
          FinishMotion();
          dragging=true;t.icon.Opacity=1;quick.Dismiss();
          Canvas.SetZIndex(t.slot,20);
          foreach(var other in tiles){
-            other.zoom.ScaleX=other.zoom.ScaleY=1;other.lift.Y=0;other.weight=other.velocity=0;
-            if(!apps.Contains(other))Slide(other.offset,0);
+            other.Magnify(1,0);other.weight=other.velocity=0;
+            if(t.right!=null?other.right==null:other.app==null)Slide(other.offset,0);
          }
          stretch.ScaleX=1;
-         t.zoom.ScaleX=t.zoom.ScaleY=1.11;t.lift.Y=-6;
+         t.Magnify(1.11,-6);
       }
-      double first=apps[0].start,last=apps.Last().start+apps.Last().pitch;
+      var apps=dragGroup;
+      var tail=apps[apps.Count-1];
+      double first=apps[0].start,last=tail.start+tail.pitch;
       double distance=Math.Min(last-t.pitch-t.start+6,Math.Max(first-t.start-6,dx+initial));
       t.offset.X=distance;
       int target=from;
@@ -90,13 +95,14 @@ public partial class Dock {
  void End(Tile t,bool commit){
     var click=startPress??t.click;startPress=null;
     bool move=dragging;dragging=false;pressed=null;
+    var group=dragGroup;dragGroup=null;
     t.icon.Opacity=1;
     if(t.slot.IsMouseCaptured)t.slot.ReleaseMouseCapture();
     if(move){
        bool changed=commit&&to!=from;
-       if(changed&&t.right==null)DockApps.SortApps(DragGroup(t).Select(a=>a.app).ToList(),from,to);
+       if(changed&&t.right==null)DockApps.SortApps(group.Select(a=>a.app).ToList(),from,to);
        if(changed&&t.right!=null){
-          var visible=DragGroup(t).Select(a=>a.right).ToList();
+          var visible=group.Select(a=>a.right).ToList();
           visible.RemoveAt(from);visible.Insert(to,t.right);
           // Keep positions of temporarily absent tray applications as well.
           var saved=(Looks.data.rightOrder??new System.Collections.Generic.List<string>())
@@ -106,7 +112,7 @@ public partial class Dock {
           for(int i=0;i<saved.Count;i++)if(visible.Contains(saved[i]))saved[i]=visible[next++];
           Looks.data.rightOrder=saved;
        }
-       foreach(var a in tiles){a.offset.BeginAnimation(TranslateTransform.XProperty,null);a.offset.X=0;a.zoom.ScaleX=a.zoom.ScaleY=1;a.lift.Y=0;}
+       foreach(var a in tiles){a.offset.BeginAnimation(TranslateTransform.XProperty,null);a.offset.X=0;a.Magnify(1,0);}
        Canvas.SetZIndex(t.slot,0);
        // Commit both sides before the next frame, without waiting for a
        // process scan. Populate also catches changes deferred during a drag.

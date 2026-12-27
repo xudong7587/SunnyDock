@@ -8,10 +8,15 @@ using System.Windows.Threading;
 // thread, and leave at most one outstanding frame for a busy dispatcher.
 internal sealed class WindowFrameClock:IDisposable {
     [DllImport("dcomp.dll")] static extern uint DCompositionWaitForCompositorClock(uint count,IntPtr handles,uint timeoutMs);
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
     readonly Dispatcher ui;
     readonly Action frame,deliver,fail;
     volatile bool stopped;
-    int posted;
+    int posted,submitted,presented;
+    // Transitions at the two ends of the animation must wait for actual
+    // composition, not an assumed number of milliseconds on the UI thread.
+    internal void AfterPresent(){Interlocked.Increment(ref submitted);}
+    internal bool Pending {get{return Volatile.Read(ref submitted)!=Volatile.Read(ref presented);}}
     internal WindowFrameClock(Dispatcher ui,Action frame,Action fallback){
         this.ui=ui;this.frame=frame;deliver=Deliver;
         fail=delegate{if(!stopped)fallback();};
@@ -20,6 +25,11 @@ internal sealed class WindowFrameClock:IDisposable {
     void Wait(object state){
         try{
             while(!stopped){
+                int ticket=Volatile.Read(ref submitted);
+                if(ticket!=Volatile.Read(ref presented)){
+                    if(DwmFlush()<0)break;
+                    Volatile.Write(ref presented,ticket);
+                }
                 if(DCompositionWaitForCompositorClock(0,IntPtr.Zero,100)!=0)break;
                 if(stopped||ui.HasShutdownStarted)return;
                 if(Interlocked.Exchange(ref posted,1)==0)

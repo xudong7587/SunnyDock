@@ -48,7 +48,7 @@ public class PreviewShelf {
         delay.Interval=TimeSpan.FromMilliseconds(360);
         delay.Tick+=delegate{
             delay.Stop();
-            if(anchor!=null&&anchor.IsMouseOver&&Mouse.LeftButton==MouseButtonState.Released&&Mouse.RightButton==MouseButtonState.Released)Redraw();
+            if(!owner.WindowInMotion&&anchor!=null&&anchor.IsMouseOver&&Mouse.LeftButton==MouseButtonState.Released&&Mouse.RightButton==MouseButtonState.Released)Redraw();
         };
         hide.Interval=TimeSpan.FromMilliseconds(305);
         hide.Tick+=delegate{hide.Stop();if(!Over)Dismiss();};
@@ -66,7 +66,7 @@ public class PreviewShelf {
         hide.Stop();
         if(this.anchor==anchor&&IsOpen)return;
         Dismiss();
-        if(anchor==null||app==null||app.Windows.Count==0)return;
+        if(owner.WindowInMotion||anchor==null||app==null||app.Windows.Count==0)return;
         this.anchor=anchor;this.app=app;delay.Start();
     }
     public void Leave(){

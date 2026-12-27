@@ -88,6 +88,8 @@ public static class DockTray
     static readonly object Gate = new object();
     static List<TrayButton> pinned = new List<TrayButton>();
     static List<TrayItem> hidden = new List<TrayItem>();
+    static int hiddenRevision;
+    internal static int HiddenRevision {get{lock(Gate)return hiddenRevision;}}
     public static List<TrayItem> Hidden { get { lock (Gate) return new List<TrayItem>(hidden); } }
     internal static TrayItem FindHidden(string key){
         lock(Gate)return hidden.Find(t=>t.MatchesKey(key));
@@ -532,6 +534,7 @@ public static class DockTray
                     int i=past.FindIndex(p=>p.Key==t.Key);
                     return i<0 ? int.MaxValue : i;
                 }).ToList();
+                hiddenRevision++;
             }
         }
         if (host!=shell || chevron!=null || result.Count>0 || next!=null)

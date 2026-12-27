@@ -99,6 +99,7 @@ partial class SunnyStart {
     // needs them beyond the first frame. Neither preloading nor moving a
     // slider issues an additional screen read.
     sealed class MenuSnapshot {
+        static readonly DesktopFrame.PixelSlot rawPixels=new DesktopFrame.PixelSlot();
         readonly Backdrop.Box area;
         readonly int width,height;
         readonly bool preview;
@@ -112,29 +113,49 @@ partial class SunnyStart {
             this.area=area;this.width=width;this.height=height;this.preview=preview;
         }
         internal ImageBrush Render(Finish f,int mode){
+            // Close can run on the UI thread while this worker copies or
+            // blurs. Hand over ownership under a short lock, never hold it
+            // during the read, rendering or clearing the buffers.
+            int[] raw;Glass.Optics lens;
+            lock(this){
+                if(closed||!area.Valid||(source==null&&sampled))return null;
+                sampled=true;
+                raw=source;source=null;
+                lens=optics;optics=null;
+            }
             try{
-                if(closed)return null;
-                var raw=source;
                 if(raw==null){
-                    if(sampled||closed)return null;
-                    sampled=true;
-                    raw=DesktopFrame.Read(area);
+                    raw=rawPixels.Take(area.W*area.H);
+                    if(closed||DesktopFrame.Read(area,raw)==null)return null;
                 }
-                if(closed||raw==null||raw.Length!=(long)area.W*area.H)return null;
-                var lens=optics;
+                if(closed)return null;
                 if(lens!=null)lens.Remap(f,mode);
                 else if(preview)lens=new Glass.Optics(f,mode,width,height);
                 else lens=Glass.Optics.ForSnapshot(f,mode,width,height);
-                if(closed||!lens.Render(raw,area.W,area.H))return null;
+                if(closed||!lens.RenderMenu(raw,area.W,area.H)||closed)return null;
                 Light=lens.Brightness(out Columns);
-                if(preview){source=raw;optics=lens;}
-                return closed?null:lens.Snapshot();
+                var frame=lens.Snapshot();
+                if(preview)lock(this){
+                    if(closed)return null;
+                    source=raw;raw=null;
+                    optics=lens;lens=null;
+                }
+                return closed?null:frame;
             }finally{
-                // A dismissal can race a native read or a blur pass.
-                if(closed){source=null;optics=null;}
+                rawPixels.Return(raw);
+                if(lens!=null)lens.ReleaseMenuPixels();
             }
         }
-        internal void Close(){closed=true;source=null;optics=null;}
+        internal void Close(){
+            int[] raw;Glass.Optics lens;
+            lock(this){
+                closed=true;
+                raw=source;source=null;
+                lens=optics;optics=null;
+            }
+            rawPixels.Return(raw);
+            if(lens!=null)lens.ReleaseMenuPixels();
+        }
     }
     void ApplyStartGlass(){
         var plate=menuGlass=new GlassPlate(Looks.StartFinish.radius,true){IsHitTestVisible=false};

@@ -33,6 +33,37 @@ internal static class OpticsCheck {
         bitmap.CopyPixels(result,bitmap.PixelWidth*4,0);
         return result;
     }
+    static void CheckMenuBuffers(){
+        var slot=new DesktopFrame.PixelSlot();
+        var first=slot.Take(2048);
+        first[0]=first[1023]=first[2047]=0x123456;
+        slot.Return(first);
+        var second=slot.Take(first.Length);
+        var other=slot.Take(first.Length);
+        DockChecks.Check(first==second&&first.All(x=>x==0)&&second!=other,
+            "exclusive cleared menu buffers");
+        slot.Return(second);slot.Return(other);
+        DockChecks.Check(slot.Take(131).Length==131&&
+            DesktopFrame.Read(new Backdrop.Box{right=11,bottom=12},new int[131])==null,
+            "snapshot buffers must match the capture size");
+        foreach(int style in new[]{0,1,2}){
+            var finish=Looks.Preset(style);
+            var box=new Backdrop.Box{left=-720,right=0,bottom=367};
+            var raw=DesktopFrame.Read(box);
+            var regular=Glass.Optics.ForSnapshot(finish,style,331,177);
+            var once=Glass.Optics.ForSnapshot(finish,style,331,177);
+            int x,y;
+            DockChecks.Check(regular.Render(raw,box.W,box.H)&&once.RenderMenu(raw,box.W,box.H),
+                "menu render");
+            var output=once.Snapshot();
+            DockChecks.Check(once.Brightness(out x).SequenceEqual(regular.Brightness(out y))&&x==y,
+                "menu contrast changed");
+            once.ReleaseMenuPixels();
+            DockChecks.Check(output.IsFrozen&&Read(regular.Snapshot()).SequenceEqual(Read(output)),
+                "released menu buffers must not change snapshot pixels");
+        }
+        Console.WriteLine("PASS cleared menu buffers, exclusive ownership, frozen pixels and contrast for all materials");
+    }
     static void CheckDirectGlass(){
         var panel=new GlassPlate(12,true);
         var renderer=new LiveLens.EdgeRenderer(164,60);
@@ -56,6 +87,8 @@ internal static class OpticsCheck {
     internal static int Run(){
         CheckDirectGlass();
         DockChecks.Check(CaptureCheck.Run()==0,"one-shot glass");
+        CheckMenuBuffers();
+        SunnyStart.MeasureSnapshotCost();
         const int width=164,height=60;
         var pixels=new int[width*height];
         for(int style=0;style<3;style++){
@@ -96,5 +129,43 @@ internal static class OpticsCheck {
         Console.WriteLine("PASS all 3 materials, identical live and snapshot pixels, reused surfaces, idle and noise rejection");
         ReuseCheck();
         return 0;
+    }
+}
+
+internal partial class SunnyStart {
+    // Compare the original private-buffer path to an actual normal menu
+    // open. Both use the same generated 175% DPI input, frozen output and
+    // prewarmed geometry. No desktop sample or WPF window participates.
+    internal static void MeasureSnapshotCost(){
+        if(!Shell.StudioTesting)throw new InvalidOperationException();
+        const int width=1108,height=706,count=4;
+        var area=new Backdrop.Box{right=1939,bottom=1236};
+        var finish=Looks.StartPreset(0);
+        Func<ImageBrush> baseline=delegate{
+            var raw=DesktopFrame.Read(area);
+            var lens=Glass.Optics.ForSnapshot(finish,0,width,height);
+            int columns;
+            DockChecks.Check(lens.Render(raw,area.W,area.H)&&lens.Brightness(out columns).Length>0,"reference glass");
+            return lens.Snapshot();
+        };
+        Func<ImageBrush> menu=delegate{
+            var scene=new MenuSnapshot(area,width,height,false);
+            try{return scene.Render(finish,0);}
+            finally{scene.Close();}
+        };
+        var method=typeof(GC).GetMethod("GetAllocatedBytesForCurrentThread",Type.EmptyTypes);
+        var allocated=method==null?null:(Func<long>)Delegate.CreateDelegate(typeof(Func<long>),method);
+        foreach(var render in new[]{baseline,menu}){
+            DockChecks.Check(render().IsFrozen,"warm menu frame");
+            var timer=new Stopwatch();
+            long before=allocated==null?0:allocated();
+            int gen=GC.CollectionCount(2);
+            timer.Start();
+            for(int i=0;i<count;i++)DockChecks.Check(render().IsFrozen,"menu frame");
+            timer.Stop();
+            long bytes=allocated==null?-1:(allocated()-before)/count;
+            Console.WriteLine("Synthetic Start 1939x1236 {0}: {1} bytes/frame, {2:F2} ms/frame, {3} Gen2 collections in {4} frames",
+                render==baseline?"private":"reused",bytes,timer.Elapsed.TotalMilliseconds/count,GC.CollectionCount(2)-gen,count);
+        }
     }
 }

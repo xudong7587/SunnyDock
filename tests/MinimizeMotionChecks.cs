@@ -11,9 +11,10 @@ using Rectangle=System.Drawing.Rectangle;
 using Screen=System.Windows.Forms.Screen;
 
 // Explicit -Minimize check. The only source is a small, non-activating
-// window owned by this process. No application scan or desktop capture.
+// window owned by this process. Visual checks are explicitly opt-in.
 internal static class MinimizeMotionChecks {
     [DllImport("user32")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32")] static extern bool ShowWindow(IntPtr h,int command);
     [DllImport("user32")] static extern int GetGuiResources(IntPtr process,int flag);
 
@@ -69,12 +70,13 @@ internal static class MinimizeMotionChecks {
                 "restore must start at the current Dock icon");
         }
         int previous=first.Width;
-        bool repeated=false;
+        bool repeated=false,covered=false;
         while(motion.Playing){
             var frame=motion.CurrentFrame;
             DockChecks.Check(motion.Restoring&&motion.Source==h&&frame.Width>=previous-1,
                 "restore must expand continuously without replay");
             if(frame.Width<width-1)DockChecks.Check(IsIconic(h),"real window surfaced before the expansion");
+            if(!IsIconic(h)&&motion.HasRestoreFrame)covered=true;
             if(!reverse&&!repeated&&frame.Width>=width*.55){
                 repeated=true;
                 item.Activate(h);
@@ -89,6 +91,8 @@ internal static class MinimizeMotionChecks {
             "restore did not hand off to the actual window");
         DockChecks.Check(previous>width*.85&&(reverse||repeated&&clock.ElapsedMilliseconds>=260),
             "restore must reach full size before handing off");
+        if(Environment.GetEnvironmentVariable("SUNNYDOCK_CHECK_HANDOFF")=="1")
+            DockChecks.Check(covered&&!motion.HasRestoreFrame,"restore must present and release a fresh handoff frame, including reversals");
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         Console.WriteLine(reverse?"PASS mid-flight reversal into restored window":"PASS Dock restore and duplicate activation");
     }
@@ -164,7 +168,7 @@ internal static class MinimizeMotionChecks {
                 await SwitchWindows(item,h,motion);
                 await Task.Delay(120);
                 process.Refresh();
-                int handles=process.HandleCount,objects=GetGuiResources(process.Handle,1);
+                int handles=process.HandleCount,objects=GetGuiResources(process.Handle,1),gdi=GetGuiResources(process.Handle,0);
                 // Drive the actual Dock click path, using only our fixture HWND.
                 DockChecks.Check(sample.IsVisible&&item.Windows.Count==1&&item.Windows[0]==h,"live test window");
                 item.Click();
@@ -182,14 +186,21 @@ internal static class MinimizeMotionChecks {
                 await WaitFor(()=>motion.CurrentFrame.Width<widest*.6,"minimize before disposal");
                 item.Click();
                 DockChecks.Check(motion.Restoring,"restore before disposal");
-                motion.Dispose();
+                if(Environment.GetEnvironmentVariable("SUNNYDOCK_CHECK_HANDOFF")=="1"){
+                    IntPtr surface=IntPtr.Zero;
+                    motion.OnNextCopy=delegate(IntPtr handle){surface=handle;motion.Dispose();};
+                    await WaitFor(()=>surface!=IntPtr.Zero&&!IsWindow(surface),
+                        "copy cancellation must safely release the backing window");
+                    Console.WriteLine("PASS disposal during copy, no stale surface");
+                }else motion.Dispose();
                 await Task.Delay(480);
                 await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
                 process.Refresh();
-                int finalHandles=process.HandleCount,finalObjects=GetGuiResources(process.Handle,1);
+                int finalHandles=process.HandleCount,finalObjects=GetGuiResources(process.Handle,1),finalGdi=GetGuiResources(process.Handle,0);
                 Console.WriteLine("Disposal iconic={0}, playing={1}, source={2}, handles {3}->{4}, USER {5}->{6}",
                     IsIconic(h),motion.Playing,motion.Source,handles,finalHandles,objects,finalObjects);
-                DockChecks.Check(IsIconic(h)&&!motion.Playing&&motion.Source==IntPtr.Zero&&finalHandles<=handles+12&&finalObjects<=objects+2,
+                Console.WriteLine("GDI objects {0}->{1}",gdi,finalGdi);
+                DockChecks.Check(IsIconic(h)&&!motion.Playing&&motion.Source==IntPtr.Zero&&finalHandles<=handles+12&&finalObjects<=objects+2&&finalGdi<=gdi+2,
                     "disposal must release resources and cancel queued restores");
                 Console.WriteLine("PASS Dock click, restore, disposal, handles {0}->{1}, USER objects {2}->{3}",
                     handles,finalHandles,objects,finalObjects);

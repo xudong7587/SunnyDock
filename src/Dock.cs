@@ -25,6 +25,7 @@ public partial class Dock:Window {
  const double pad=6.25,boardH=60,side=40,windowH=112,hoverGrowth=.46,hoverLift=2;
  static double IconSize {get{return Looks.data.iconSize;}}
  readonly ScaleTransform iconScale=new ScaleTransform();
+ readonly ScaleTransform canvasScale=new ScaleTransform();
  internal static int BottomGap { get{return Math.Max(0,Math.Min(24,Looks.data.bottomGap));} }
  double gap {get{return BottomGap;}}
  internal static IntPtr SettingsHandle {
@@ -48,18 +49,27 @@ public partial class Dock:Window {
  class Tile{
     public Border slot;public FrameworkElement icon;public double start,pitch,weight,velocity;public bool grow;
     public TranslateTransform offset=new TranslateTransform();
-    public ScaleTransform zoom=new ScaleTransform();
-    public TranslateTransform lift=new TranslateTransform();
+    public readonly MatrixTransform magnifier=new MatrixTransform();
+    double scale=1,lift;
+    public void Magnify(double size,double y){
+        // The cached glyph scales around its bottom centre, then rises.
+        // A single change keeps the transform tree quiet on distant tiles.
+        if(scale==size&&lift==y)return;
+        scale=size;lift=y;
+        magnifier.Matrix=new Matrix(size,0,0,size,0,y);
+    }
     public DockApp app;public Border dot;public string right,artKey;public Action click;
  }
  List<Tile> tiles=new List<Tile>();
- List<MacClock> clocks=new List<MacClock>();
- string signature,frameSignature;bool animating;int ticks;TimeSpan previousFrame;
+ List<Tile> clocks=new List<Tile>();
+ string signature,frameSignature;bool animating;TimeSpan previousFrame;
+ long clockSecond=-1;
  public Dock(Screen s){
     screen=s;lens=new LiveLens(plate,canvas);ink=new WidgetInk(plate);shelf=new PreviewShelf(this);quick=new QuickPanel(this);WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;AllowsTransparency=true;
     ShowInTaskbar=false;Topmost=true;ShowActivated=false;Background=Brushes.Transparent;
     Title="SunnyDock · "+s.DeviceName;
     plateLayer.Child=plate;plateLayer.RenderTransform=stretch;plateLayer.CacheMode=boardCache;
+    canvas.RenderTransform=canvasScale;
     Content=canvas;Width=360;Height=windowH;Left=-4000;Top=-4000;
     SourceInitialized+=delegate{Shell.InitWindow(this,s.Primary);};
     MouseRightButtonUp+=delegate(object o,MouseButtonEventArgs e){if(!e.Handled)Menu(null);};
@@ -85,7 +95,7 @@ public partial class Dock:Window {
  }
  void ApplyScale(){
     if(baseW<1||sw<1)return;
-    iconScale.ScaleX=iconScale.ScaleY=IconSize/side;
+    if(iconScale.ScaleX!=IconSize/side)iconScale.ScaleX=iconScale.ScaleY=IconSize/side;
     total=pad;
     foreach(var tile in tiles){
         tile.start=total;
@@ -103,7 +113,7 @@ public partial class Dock:Window {
     var source=PresentationSource.FromVisual(this);
     DockWorkArea.Publish(new WindowInteropHelper(this).Handle,
         (int)Math.Ceiling((boardH+gap)*k*source.CompositionTarget.TransformToDevice.M22));
-    canvas.RenderTransform=new ScaleTransform(k,k);
+    if(canvasScale.ScaleX!=k)canvasScale.ScaleX=canvasScale.ScaleY=k;
     // Cache the finished material, including its shadow. Keep a bounded
     // texture even on very wide monitors, and leave room for magnification.
     double resolution=k*source.CompositionTarget.TransformToDevice.M11;
@@ -144,13 +154,12 @@ public partial class Dock:Window {
     child.VerticalAlignment=VerticalAlignment.Center;child.HorizontalAlignment=HorizontalAlignment.Center;
     child.Margin=new Thickness(0);
     if(grow)child.LayoutTransform=iconScale;
-    var tx=new TransformGroup();tx.Children.Add(t.zoom);tx.Children.Add(t.lift);
     if(action!=null)child.Effect=Shade(grow?3.9:1.8,grow?1.15:.65,grow?.31:.26);
     // Transform the cache as a unit. Scaling the source inside it would
     // force re-rasterization of the icon and its shadow on every frame.
     box.Children.Add(new Border{Child=child,HorizontalAlignment=HorizontalAlignment.Center,
         VerticalAlignment=VerticalAlignment.Center,RenderTransformOrigin=new Point(.5,1),
-        RenderTransform=tx,CacheMode=grow?glyphCache:null});
+        RenderTransform=t.magnifier,CacheMode=grow?glyphCache:null});
     t.slot=new Border{Width=pitch,Height=boardH,RenderTransform=t.offset,Child=box};
     if(action!=null){
        t.slot.Cursor=Cursors.Hand;t.slot.ToolTip=text;
@@ -177,8 +186,8 @@ public partial class Dock:Window {
              tile.slot.MouseLeave+=delegate{quick.Leave();};
           }
        }else if(key=="date"||key=="clock"){
-          if(face is MacClock)clocks.Add((MacClock)face);
           tile=Add(face,pitch,Widgets.Name(key),delegate{Shell.Keys(78);},true);
+          if(face is MacClock)clocks.Add(tile);
        }else if(key=="cw"){
           tile=Add(face,pitch,"Codex 用量 · 点击管理账号",delegate{Configure(2,new DockApp{Key="cw"});},true);
        }else{
@@ -237,8 +246,10 @@ public partial class Dock:Window {
     foreach(var old in remaining.Values)canvas.Children.Remove(old.slot);
     foreach(var t in previous.Skip(1).Where(t=>t.app==null)){tiles.Add(t);total+=t.pitch;}
  }
+ internal bool PopulatePending {get;private set;}
  public void Populate(){
-   if(pressed!=null)return;
+   PopulatePending=pressed!=null;
+   if(PopulatePending)return;
    var art=Shell.apps.Select(a=>a.Key+"="+LocalStudio.AssetFor(a.Key)+(a.Program==null?"":"/"+a.Program.Id)).ToArray();
    string frame=Looks.revision+"#"+string.Join("|",Shell.tray.Where(t=>!LocalStudio.Reporter(t.Key)&&!LocalStudio.Reporter(t.Name)&&
        Widgets.Enabled(t.Key)&&!Widgets.IsWallpaper(t.Key)&&!TrayPin.Pinned(t.PinKey)).Select(a=>a.Key+(a.Icon==null?"0":"1")))+
@@ -250,7 +261,7 @@ public partial class Dock:Window {
      shelf.Dismiss();quick.Dismiss();
      if(reuse)SyncApplications(art);
      else{
-        canvas.Children.Clear();tiles.Clear();clocks.Clear();total=pad;
+        canvas.Children.Clear();tiles.Clear();clocks.Clear();clockSecond=-1;total=pad;
         canvas.Children.Add(plateLayer);
         var start=Add(Art(null,side),pitch,"开始",ToggleStart,true);
         System.Windows.Automation.AutomationProperties.SetName(start.slot,"开始");
@@ -269,9 +280,13 @@ public partial class Dock:Window {
    }
    int index=0;
    foreach(var t in tiles)if(t.app!=null){
-      t.app=Shell.apps[index++];t.dot.Visibility=t.app.Windows.Count>0?Visibility.Visible:Visibility.Hidden;
-      ToolTipService.SetIsEnabled(t.slot,t.app.Windows.Count==0);
-      t.dot.Opacity=t.app.Active?1:.95;
+      t.app=Shell.apps[index++];
+      bool showTip=t.app.Windows.Count==0;
+      var visibility=showTip?Visibility.Hidden:Visibility.Visible;
+      double opacity=t.app.Active?1:.95;
+      if(t.dot.Visibility!=visibility)t.dot.Visibility=visibility;
+      if(ToolTipService.GetIsEnabled(t.slot)!=showTip)ToolTipService.SetIsEnabled(t.slot,showTip);
+      if(t.dot.Opacity!=opacity)t.dot.Opacity=opacity;
    }
  }
  bool fullCandidate;
@@ -284,44 +299,58 @@ public partial class Dock:Window {
       if(candidate)Hide();else Show();
       Shell.Log(candidate?"Dock entered fullscreen mode":"Dock returned from fullscreen mode");
    }
-   if(IsVisible&&++ticks%3==1){
-
-    foreach(var c in clocks){c.InvalidateVisual();var tile=tiles.Find(t=>t.icon==c);if(tile!=null)tile.slot.ToolTip=DateTime.Now.ToString("M月d日 dddd  HH:mm:ss");}
+   if(!IsVisible||clocks.Count==0)return;
+   var now=DateTime.Now;
+   long second=now.Ticks/TimeSpan.TicksPerSecond;
+   if(clockSecond==second)return;
+   bool newDay=clockSecond<0||clockSecond/86400!=second/86400;
+   clockSecond=second;
+   string caption=now.ToString("M月d日 dddd  HH:mm:ss");
+   foreach(var tile in clocks){
+      if(tile.right=="clock"||newDay)tile.icon.InvalidateVisual();
+      tile.slot.ToolTip=caption;
    }
  }
  void Animate(){if(!dragging&&!animating&&SystemParameters.ClientAreaAnimation){previousFrame=TimeSpan.Zero;animating=true;CompositionTarget.Rendering+=Frame;}}
  // sunny-touch 1.1.0 magnifier(): cosine weights, cumulative push, stretch and lift.
  void Frame(object sender,EventArgs e){
     if(dragging){animating=false;CompositionTarget.Rendering-=Frame;return;}
-    double x=Mouse.GetPosition(canvas).X-(Width/k-baseW)/2;
-    bool on=IsMouseOver&&Mouse.LeftButton==MouseButtonState.Released;
     var time=((RenderingEventArgs)e).RenderingTime;
     if(time==previousFrame)return;
+    bool on=IsMouseOver&&Mouse.LeftButton==MouseButtonState.Released;
+    double x=on?Mouse.GetPosition(canvas).X-(Width/k-baseW)/2:0;
     double dt=previousFrame==TimeSpan.Zero?1d/120:Math.Min(.045,Math.Max(0,(time-previousFrame).TotalSeconds));
     previousFrame=time;
     if(!LayoutZoom(x,on,dt)){animating=false;CompositionTarget.Rendering-=Frame;}
  }
  bool LayoutZoom(double x,bool on,double dt){
     double sum=0;bool changed=false;
+    double freq=on?46:32,fall=Math.Exp(-freq*dt),size=IconSize;
     foreach(var t in tiles){
-       double dist=Math.Abs(t.start+t.pitch/2-x);
-       double w=!on||t.slot.Cursor==null?0: .5+.5*Math.Cos(Math.Min(1,dist/(2.4*t.pitch))*Math.PI);
+       double w=0;
+       if(on&&t.click!=null){
+          double dist=Math.Abs(t.start+t.pitch/2-x),range=2.4*t.pitch;
+          if(dist<range)w=.5+.5*Math.Cos(dist/range*Math.PI);
+       }
+       if(w==0&&t.weight==0&&t.velocity==0)continue;
        // Analytic critically damped spring, independent of the monitor refresh rate.
-       double freq=on?46:32,delta=t.weight-w,v=t.velocity+freq*delta,fall=Math.Exp(-freq*dt);
+       double delta=t.weight-w,v=t.velocity+freq*delta;
        if(Math.Abs(delta)>.00045||Math.Abs(t.velocity)>.025){
          changed=true;t.weight=Math.Max(0,Math.Min(1,w+(delta+v*dt)*fall));t.velocity=(t.velocity-freq*v*dt)*fall;
        }else{t.weight=w;t.velocity=0;}
-       sum+=t.weight*(t.grow?IconSize:12);
+       sum+=t.weight*(t.grow?size:12);
     }
     double gain=Math.Max(0,Math.Min(hoverGrowth,(Width/k-baseW-8)/Math.Max(1,sum)));
     double shift=-sum*gain/2;
     foreach(var t in tiles){
-      double factor=t.weight*gain,extra=factor*(t.grow?IconSize:12);
-      t.offset.X=shift+extra*.5;t.lift.Y=-hoverLift*t.weight;
-      t.zoom.ScaleX=t.zoom.ScaleY=1+factor*(t.grow?1:.45);shift+=extra;
+      double factor=t.weight*gain,extra=factor*(t.grow?size:12),offset=shift+extra*.5;
+      if(t.offset.X!=offset)t.offset.X=offset;
+      t.Magnify(1+factor*(t.grow?1:.45),-hoverLift*t.weight);
+      shift+=extra;
     }
     // Keep layout and the screen-space centre fixed for the whole spring.
-    stretch.ScaleX=1+sum*gain/baseW;
+    double scale=1+sum*gain/baseW;
+    if(stretch.ScaleX!=scale)stretch.ScaleX=scale;
     return changed;
  }
  public void Detail(string path){

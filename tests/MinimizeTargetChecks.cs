@@ -7,8 +7,16 @@ public partial class Dock {
     internal static void VerifyMinimizeFrames(){
         var work=new Rectangle(-2560,64,2560,1320);
         var normal=new Rectangle(-1900,220,870,620);
+        var footprint=MinimizeMotion.RestoreFootprint(normal,work);
+        DockChecks.Check(footprint.Contains(normal)&&work.Contains(footprint)&&footprint.Bottom==work.Bottom&&
+            footprint.Left==work.Left&&footprint.Right==work.Right&&footprint.Top>work.Top&&
+            MinimizeMotion.RestoreFootprint(work,work)==work&&
+            MinimizeMotion.RestoreFootprint(new Rectangle(-320,30,800,450),work)==work&&
+            MinimizeMotion.RestoreFootprint(new Rectangle(300,30,400,500),work).IsEmpty,
+            "cover the native taskbar path on the target monitor only");
         DockChecks.Check(MinimizeMotion.SourceBounds(normal,work,new System.Drawing.Size(2576,1336))==work&&
             MinimizeMotion.SourceBounds(normal,work,normal.Size)==normal&&
+            MinimizeMotion.SourceBounds(new Rectangle(normal.X,normal.Y,normal.Width,normal.Height+10),work,normal.Size)==normal&&
             MinimizeMotion.SourceBounds(normal,work,new System.Drawing.Size(1280,1320))==normal,
             "maximized origin uses the DWM surface and workspace, normal and snapped windows stay local");
         var icon=new Rectangle(-1520,844,80,80);

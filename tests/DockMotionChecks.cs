@@ -8,6 +8,32 @@ using System.Windows.Media;
 using System.Windows.Threading;
 
 public partial class Dock {
+    // Measure only UI-thread transforms, without VSync, input injection or
+    // screen reads. Use the same pointer path on every monitor and build.
+    void CheckHoverSweep(){
+        const int period=240,frames=period*5;
+        const double dt=1d/160;
+        var path=new double[period];
+        for(int i=0;i<period;i++)path[i]=baseW*(.5-.46*Math.Cos(2*Math.PI*i/period));
+        for(int i=0;i<period;i++)LayoutZoom(path[i],true,dt);
+        var method=typeof(GC).GetMethod("GetAllocatedBytesForCurrentThread",Type.EmptyTypes);
+        var allocated=method==null?null:(Func<long>)Delegate.CreateDelegate(typeof(Func<long>),method);
+        var timer=new Stopwatch();
+        long start=allocated==null?0:allocated();
+        timer.Start();
+        for(int i=0;i<frames;i++)LayoutZoom(path[i%period],true,dt);
+        timer.Stop();
+        long bytes=allocated==null?-1:allocated()-start;
+        Console.WriteLine("Dock synthetic hover: {0} tiles, {1} steps, {2:F2} ms, {3} bytes on UI thread",
+            tiles.Count,frames,timer.Elapsed.TotalMilliseconds,bytes);
+        var target=tiles[1];
+        for(int i=0;i<72;i++)LayoutZoom(target.start+target.pitch/2,true,dt);
+        DockChecks.Check(target.weight==1&&tiles.Where(t=>t.click==null).All(t=>t.weight==0)&&
+            tiles.All(t=>t.slot.IsMeasureValid&&t.slot.IsArrangeValid),"hover must reach the target without layout");
+        for(int i=0;i<96;i++)LayoutZoom(0,false,dt);
+        DockChecks.Check(!LayoutZoom(0,false,dt)&&stretch.ScaleX==1&&
+            tiles.All(t=>t.offset.X==0&&t.weight==0&&t.velocity==0),"hover did not return to rest");
+    }
     internal async Task VerifyDockMotion(){
         if(!Shell.StudioTesting||Shell.views.Count!=0||Opacity!=0)throw new InvalidOperationException();
         if(!SystemParameters.ClientAreaAnimation)return;
@@ -39,6 +65,7 @@ public partial class Dock {
             Looks.data=new Looks{scale=90,iconSize=32,spacing=8};
             Looks.InitStartGlass();Looks.data.InitWidgets();
             Shell.apps=apps;Populate();UpdateLayout();await wait();
+            CheckHoverSweep();
             var leaving=find(middle);
             var keep=tiles.Where(t=>t!=leaving).ToArray();
             double initialY=center(leaving).Y,initialWidth=span(),initialPitch=leaving.pitch*k;

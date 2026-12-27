@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 using Screen=System.Windows.Forms.Screen;
 using Forms=System.Windows.Forms;
 using System.Text;
-[assembly:System.Reflection.AssemblyVersion("1.1.22.0")]
+[assembly:System.Reflection.AssemblyVersion("1.1.26.0")]
 [assembly:System.Reflection.AssemblyTitle("SunnyDock")]
 [assembly:System.Reflection.AssemblyCompany("xudong7587")]
 
@@ -102,12 +102,24 @@ public static class Shell {
  public static List<DockApp> apps=new List<DockApp>();
  public static void Log(string s){try{File.AppendAllText(Path.Combine(Dir,"dock.log"),DateTime.Now.ToString("s")+" "+s+Environment.NewLine);}catch{}}
  public static void Quit(){if(closing)return;closing=true;Bars(true);Application.Current.Shutdown();}
- public static void Refresh(){
+ static int lastCatalog=-1,lastPrograms,lastLooks,lastHidden;
+ static List<TrayItem> lastTray;
+ public static void Refresh(){RefreshApps(false);}
+ static void RefreshApps(bool periodic){
    DockApps.Scan(delegate(List<DockApp> found){
       if(closing)return;
+      // A periodic scan still observes activation, grouping and HWND order.
+      // Only bypass UI work if the theme, menu and both trays also match.
+      int catalog=StartCatalog.LoadedVersion,programs=SunnyStart.CatalogRevision,hidden=DockTray.HiddenRevision;
+      if(periodic&&catalog>=0&&lastCatalog==catalog&&lastPrograms==programs&&
+         lastLooks==Looks.revision&&lastTray==tray&&lastHidden==hidden&&DockApps.SameApplications(apps,found)){
+         foreach(var v in views)if(v.PopulatePending)v.Populate();
+         return;
+      }
       apps=found;
       LocalStudio.Initialize();
       foreach(var v in views)v.Populate();
+      lastCatalog=catalog;lastPrograms=programs;lastLooks=Looks.revision;lastTray=tray;lastHidden=hidden;
    });
  }
  static string screens;
@@ -143,7 +155,18 @@ public static class Shell {
        Bars(false);
  }
  static void Arrange(){
-    var all=Screen.AllScreens.Where(s=>UseScreen(s.Primary,Looks.data.primaryOnly))
+    var available=Screen.AllScreens;
+    if(views.Count==screenCount&&screenCount>0){
+       int matched=0;
+       foreach(var s in available)if(UseScreen(s.Primary,Looks.data.primaryOnly)){
+          bool exists=false;
+          foreach(var v in views)if(SameScreen(v.screen,s)){exists=true;break;}
+          if(!exists){matched=-1;break;}
+          matched++;
+       }
+       if(matched==screenCount)return;
+    }
+    var all=available.Where(s=>UseScreen(s.Primary,Looks.data.primaryOnly))
         .OrderByDescending(s=>s.Primary).ToArray();
     string sig=string.Join(";",all.Select(s=>s.DeviceName+s.Bounds+s.Primary));
     if(sig==screens)return;
@@ -258,7 +281,7 @@ public static class Shell {
         if(stop.WaitOne(0)){Quit();return;}
         if(closing)return;
         if(guard.HasExited){Quit();return;}
-        if(n%4==3){Arrange();Refresh();}
+        if(n%4==3){Arrange();RefreshApps(true);}
         if(showMenu.WaitOne(0)&&views.Count>0)views[0].ToggleStart();
         if(n%45==44)UpdateTray();
         foreach(var v in views)v.Tick();

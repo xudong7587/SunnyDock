@@ -466,6 +466,8 @@ public static class StartCatalog {
     static bool stocked;
     static int generation;
     public static int Version{get{lock(Gate)return generation;}}
+    // An empty first scan must still get its scheduled retry at sign-in.
+    internal static int LoadedVersion{get{lock(Gate)return ready&&current.Count>0?generation:-1;}}
     static void Build(){
         var all=new Dictionary<string,Entry>(StringComparer.OrdinalIgnoreCase);
         object shell=null;

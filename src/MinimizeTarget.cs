@@ -4,6 +4,7 @@ using Rectangle=System.Drawing.Rectangle;
 
 public partial class Dock {
     bool minimizing;
+    internal bool WindowInMotion {get{return minimizing;}}
     internal void SetMinimizing(bool active){
         minimizing=active;
         if(active)shelf.Dismiss();

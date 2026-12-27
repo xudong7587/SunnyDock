@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 internal static class Backdrop {
     internal struct Box {
@@ -15,11 +16,28 @@ internal static class Backdrop {
 // The menu reads one area. The Dock reads only narrow bands outside its
 // plate. No persistent capture windows or full-desktop bitmap.
 internal static class DesktopFrame {
-    internal static int[] Read(Backdrop.Box rect){
+    // Reuse a cleared large-object allocation between quick menu opens.
+    // The weak slot never keeps it alive across a collection, and taking
+    // ownership is atomic even if a cancelled read is still finishing.
+    internal sealed class PixelSlot {
+        WeakReference spare;
+        internal int[] Take(int count){
+            var slot=Interlocked.Exchange(ref spare,null);
+            var pixels=slot==null?null:slot.Target as int[];
+            return pixels!=null&&pixels.Length==count?pixels:new int[count];
+        }
+        internal void Return(int[] pixels){
+            if(pixels==null)return;
+            Array.Clear(pixels,0,pixels.Length);
+            if(pixels.Length<=4194304)Interlocked.Exchange(ref spare,new WeakReference(pixels));
+        }
+    }
+    internal static int[] Read(Backdrop.Box rect,int[] buffer=null){
         if(!rect.Valid)return null;
         int w=rect.W,h=rect.H;
-        if(Shell.StudioTesting)return Fixture(w,h);
-        int[] pixels=new int[w*h];
+        if(buffer!=null&&buffer.Length!=w*h)return null;
+        int[] pixels=buffer??new int[w*h];
+        if(Shell.StudioTesting)return Fixture(w,h,pixels);
         var handle=GCHandle.Alloc(pixels,GCHandleType.Pinned);
         try{
             using(var bitmap=new Bitmap(w,h,w*4,PixelFormat.Format32bppRgb,handle.AddrOfPinnedObject()))
@@ -31,8 +49,7 @@ internal static class DesktopFrame {
         }catch(Exception){return null;}
         finally{handle.Free();}
     }
-    static int[] Fixture(int w,int h){
-        var pixels=new int[w*h];
+    static int[] Fixture(int w,int h,int[] pixels){
         for(int i=0;i<pixels.Length;i++)pixels[i]=(i%w*255/w)<<16|(i/w*255/h)<<8|92;
         return pixels;
     }

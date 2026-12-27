@@ -75,8 +75,10 @@ partial class SunnyStart {
         for(int i=0;i<passes;i++){
             var lens=Glass.Optics.ForSnapshot(finish,0,w,h);
             int columns;
-            DockChecks.Check(lens.Render(pixels,w,h)&&lens.Brightness(out columns).Length>0&&
-                lens.Snapshot().IsFrozen,"synthetic glass frame");
+            try{
+                DockChecks.Check(lens.RenderMenu(pixels,w,h)&&lens.Brightness(out columns).Length>0&&
+                    lens.Snapshot().IsFrozen,"synthetic glass frame");
+            }finally{lens.ReleaseMenuPixels();}
         }
         Console.WriteLine("Start synthetic 1108x706 warm geometry: {0:F2} ms/frame over {1} frames, excluding desktop read and display",
             watch.Elapsed.TotalMilliseconds/passes,passes);

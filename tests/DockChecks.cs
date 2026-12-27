@@ -29,7 +29,7 @@ internal static class DockChecks {
             switch(args[1]){
                 case "Optics":
                     ThemeActivationChecks.Run(false);
-                    Config();Preferences();StartShortcut();GeneratorChecks.Run();ThemeAliasChecks.Run();WallpaperChecks.Run();
+                    Config();ScanChanges();Preferences();StartShortcut();GeneratorChecks.Run();ThemeAliasChecks.Run();WallpaperChecks.Run();
                     TrayPinChecks.Run();Dock.VerifyMinimizeFrames();
                     return OpticsCheck.Run();
                 case "Icons":return IconArtworkChecks.Run();
@@ -134,6 +134,24 @@ internal static class DockChecks {
         Check(!Looks.data.codexBound&&File.ReadAllText(Path.Combine(Shell.Dir,"glass.json")).IndexOf("example.org")<0,"no account details in profile");
         Looks.data=new Looks();Looks.InitStartGlass();
         Console.WriteLine("PASS isolated preferences, multi-display selection, widget toggles, migration and simulated Codex limits");
+    }
+    static void ScanChanges(){
+        Func<DockApp> app=()=>new DockApp{Key="sample.exe",Name="Sample",Path="sample.exe",
+            Windows={new IntPtr(13),new IntPtr(24)}};
+        var first=new System.Collections.Generic.List<DockApp>{app()};
+        var second=new System.Collections.Generic.List<DockApp>{app()};
+        Check(DockApps.SameApplications(first,second),"unchanged application scan");
+        second[0].Windows.Reverse();
+        Check(!DockApps.SameApplications(first,second),"window order changed");
+        second[0]=app();second[0].Active=true;
+        Check(!DockApps.SameApplications(first,second),"focus changed");
+        second[0]=app();second[0].Pinned=true;
+        Check(!DockApps.SameApplications(first,second),"pin changed");
+        second[0]=app();second[0].Windows[0]=new IntPtr(73);
+        Check(!DockApps.SameApplications(first,second),"window replaced");
+        second[0]=app();second[0].Path="another.lnk";
+        Check(!DockApps.SameApplications(first,second),"launch identity changed");
+        Console.WriteLine("PASS unchanged scan, activation, launch and grouping changes");
     }
     static void Config(){
         string path=Path.Combine(Shell.Dir,"glass.json");
