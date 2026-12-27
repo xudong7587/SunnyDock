@@ -1,4 +1,4 @@
-param([switch]$WebView2Files)
+param([switch]$WebView2Files,[switch]$Checks)
 $ErrorActionPreference='Stop'
 # Microsoft.Web.WebView2 1.0.2792.45 (.NET Framework, x64).
 # The installer uses the same pin before stopping the running Dock.
@@ -28,5 +28,12 @@ foreach($entry in (Get-ChildItem -LiteralPath $web -File -Recurse)){
  $name=$entry.FullName.Substring($web.Length+1).Replace('\','/')
  if($entry.Extension -in '.js','.css','.svg','.html','.json','.txt','.png'){$refs+="/resource:$($entry.FullName),page/$name"}
 }
-& "$fx\csc.exe" /nologo /codepage:65001 /optimize+ /target:winexe /platform:x64 /out:SunnyDock.exe /win32manifest:app.manifest @refs @files
+$target=@('/target:winexe','/out:SunnyDock.exe')
+if($Checks){
+ $tests=Join-Path (Split-Path $PSScriptRoot) 'tests'
+ $out=New-Item -Path "$tests\bin" -ItemType Directory -Force
+ $files+=Get-ChildItem -LiteralPath $tests -Filter '*.cs' | Select-Object -ExpandProperty FullName
+ $target=@('/target:exe','/main:DockChecks',"/out:$($out.FullName)\DockChecks.exe")
+}
+& "$fx\csc.exe" /nologo /codepage:65001 /optimize+ /platform:x64 /win32manifest:app.manifest @target @refs @files
 if($LASTEXITCODE -ne 0){ throw "Compilation failed" }

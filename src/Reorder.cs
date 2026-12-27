@@ -8,6 +8,7 @@ using System.Windows.Input;
 
 public partial class Dock {
  Tile pressed;
+ Action startPress;
  Point pressedAt;
  double initial;
  int from,to;
@@ -30,8 +31,11 @@ public partial class Dock {
    }
    t.slot.MouseLeftButtonDown+=delegate(object o,MouseButtonEventArgs e){
       if(pressed!=null)return;
-      shelf.Dismiss();if(t.right!="control")quick.Dismiss();
+      bool start=!movable&&t.click==(Action)ToggleStart;
+      if(start)DismissPanels();
+      else{shelf.Dismiss();if(t.right!="control")quick.Dismiss();}
       if(!t.slot.CaptureMouse())return;
+      startPress=start?SunnyStart.StartButtonPress(this):null;
       pressed=t;pressedAt=e.GetPosition(canvas);initial=t.offset.X;dragging=false;
       from=to=movable?DragGroup(t).IndexOf(t):-1;
       t.icon.Opacity=.76;e.Handled=true;
@@ -45,13 +49,14 @@ public partial class Dock {
       var apps=DragGroup(t);
       bool start=!dragging;
       if(start){
+         FinishMotion();
          dragging=true;t.icon.Opacity=1;quick.Dismiss();
          Canvas.SetZIndex(t.slot,20);
          foreach(var other in tiles){
             other.zoom.ScaleX=other.zoom.ScaleY=1;other.lift.Y=0;other.weight=other.velocity=0;
             if(!apps.Contains(other))Slide(other.offset,0);
          }
-         plate.Width=baseW;Canvas.SetLeft(plate,(Width/k-baseW)/2);
+         stretch.ScaleX=1;
          t.zoom.ScaleX=t.zoom.ScaleY=1.11;t.lift.Y=-6;
       }
       double first=apps[0].start,last=apps.Last().start+apps.Last().pitch;
@@ -83,6 +88,7 @@ public partial class Dock {
    t.slot.LostMouseCapture+=delegate{if(pressed==t)End(t,false);};
  }
  void End(Tile t,bool commit){
+    var click=startPress??t.click;startPress=null;
     bool move=dragging;dragging=false;pressed=null;
     t.icon.Opacity=1;
     if(t.slot.IsMouseCaptured)t.slot.ReleaseMouseCapture();
@@ -102,9 +108,11 @@ public partial class Dock {
        }
        foreach(var a in tiles){a.offset.BeginAnimation(TranslateTransform.XProperty,null);a.offset.X=0;a.zoom.ScaleX=a.zoom.ScaleY=1;a.lift.Y=0;}
        Canvas.SetZIndex(t.slot,0);
-       if(changed&&t.right!=null)Looks.Update();else Shell.Refresh();
+       // Commit both sides before the next frame, without waiting for a
+       // process scan. Populate also catches changes deferred during a drag.
+       if(changed)Looks.Update();else Populate();
     }else if(commit){
-       if(t.app!=null)t.app.Click();else if(t.click!=null)t.click();
+       if(t.app!=null)t.app.Click();else if(click!=null)click();
     }
     Animate();
  }

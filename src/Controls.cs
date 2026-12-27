@@ -12,11 +12,21 @@ public partial class Dock {
  static Settings options;
  public static void Configure(){Configure(0,null);}
  public static void Configure(int tab,DockApp app){
-    if(options==null){options=new Settings();options.Closed+=delegate{options=null;};options.Show();}
-    options.WindowState=WindowState.Normal;options.Activate();options.Open(tab,app);
+    if(options==null){options=new Settings(tab,app);options.Closed+=delegate{options=null;};options.Show();}
+    else {options.CancelExit();options.Open(tab,app);}
+    options.WindowState=WindowState.Normal;options.Activate();
+ }
+ internal static bool ResumeSettings(IntPtr window){
+    return options!=null&&window!=IntPtr.Zero&&window==SettingsHandle&&options.CancelExit();
  }
  Popup commands;
- void Menu(DockApp a){
+ void TrayMenu(string key,bool fromPopup=false){
+   if((!fromPopup&&!TrayPin.Pinned(key))||(Keyboard.Modifiers&ModifierKeys.Shift)!=0){
+     SelectTray(key,true);return;
+   }
+   Menu(null,key);
+ }
+ void Menu(DockApp a,string trayKey=null){
    shelf.Dismiss();
    if(overflow!=null)overflow.IsOpen=false;
    if(commands!=null)commands.IsOpen=false;
@@ -31,28 +41,72 @@ public partial class Dock {
      button.Height=32;button.Padding=new Thickness(2,0,7,0);items.Children.Add(button);
    };
    Action line=delegate{items.Children.Add(new Border{Background=Skin.Brush("#DDE4EE"),Height=1,Margin=new Thickness(9,5,9,5)});};
+   if(trayKey!=null){
+     bool pinned=TrayPin.Pinned(trayKey)&&Widgets.Enabled(trayKey);
+     item(pinned?"\uE77A":"\uE718",pinned?"从 Dock 取消固定":"钉在 Dock",delegate{
+       if(pinned)TrayPin.Unpin(trayKey);else TrayPin.Pin(trayKey);
+     });
+     line();
+     item("\uE8A7","打开",delegate{SelectTray(trayKey,false);});
+     item("\uE700","显示原托盘菜单",delegate{SelectTray(trayKey,true);});
+     commands.IsOpen=true;
+     return;
+   }
    if(a!=null){
      foreach(var h in a.Windows.Take(8)){
        var title=a.Title(h);item("\uE8A7",title.Length>0?title:a.Name,delegate{a.Activate(h);});
      }
      if(a.Windows.Count>0)line();
      item("\uE710","打开新窗口",a.NewInstance);
-     item(a.Pinned?"\uE77A":"\uE718",a.Pinned?"取消固定":"固定到 Dock",delegate{a.TogglePin();Shell.Refresh();});
+     item(a.Pinned?"\uE77A":"\uE718",a.Pinned?"从 Dock 取消固定":"钉在 Dock",delegate{a.TogglePin();Shell.Refresh();});
      item("\uE790","更换图标…",delegate{Configure(1,a);});
      if(a.Windows.Count>0)item("\uE8BB",a.Windows.Count==1?"关闭窗口":"关闭该应用的所有窗口",a.CloseWindows);
      line();
    }
    item("\uE713","Dock 设置…",Configure);
-   if(a==null)item("\uE8A9","开始菜单设置…",delegate{Configure(4,null);});
-   if(a==null){item("\uE790","图标与主题",delegate{Configure(1,null);});item("\uE823","时钟和日历",delegate{Configure(2,null);});}
+   if(a==null)item("\uE8A9","开始菜单设置…",delegate{Configure(3,null);});
+   if(a==null){item("\uE790","图标与主题",delegate{Configure(1,null);});item("\uE823","小组件",delegate{Configure(2,null);});}
    item("\uE790","本机主题工作室",delegate{LocalStudio.Show(a==null?"win":a.Key);});
-   if(a==null)item("\uE7F8","布局",delegate{Configure(3,null);});
    item("\uE9D9","任务管理器",delegate{System.Diagnostics.Process.Start("taskmgr.exe");});
    line();item("\uE7E8","退出并恢复系统任务栏",Shell.Quit);
 
    commands.IsOpen=true;
  }
  Popup overflow;
+ void BindTrayEntry(Grid button,Popup popup,TrayItem entry){
+    Point origin=new Point();
+    button.ToolTip=entry.Name+"\n拖到 Dock 固定 · Shift+右键打开原托盘菜单";
+    System.Windows.Automation.AutomationProperties.SetName(button,entry.Name);
+    button.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){
+       origin=e.GetPosition(button);e.Handled=button.CaptureMouse();
+    };
+    button.MouseMove+=delegate(object sender,MouseEventArgs e){
+       if(!button.IsMouseCaptured)return;
+       if(e.LeftButton!=MouseButtonState.Pressed){button.ReleaseMouseCapture();return;}
+       var delta=e.GetPosition(button)-origin;
+       if(Math.Abs(delta.X)<SystemParameters.MinimumHorizontalDragDistance&&
+          Math.Abs(delta.Y)<SystemParameters.MinimumVerticalDragDistance)return;
+       button.ReleaseMouseCapture();e.Handled=true;
+       var data=TrayPin.Begin(entry);
+       if(data==null)return;
+       try{
+          // The popup can now disappear. Its owning Dock remains a valid
+          // drag source even if Explorer refreshes the overflow list.
+          popup.IsOpen=false;
+          DragDrop.DoDragDrop(this,data,DragDropEffects.Copy);
+       }catch(System.Runtime.InteropServices.COMException ex){Shell.Log("Tray drag: "+ex.ErrorCode);}
+       finally{TrayPin.End();}
+    };
+    button.MouseLeftButtonUp+=delegate(object sender,MouseButtonEventArgs e){
+       if(!button.IsMouseCaptured)return;
+       var point=e.GetPosition(button);button.ReleaseMouseCapture();e.Handled=true;
+       if(!popup.IsOpen||point.X<0||point.Y<0||point.X>=button.ActualWidth||point.Y>=button.ActualHeight)return;
+       popup.IsOpen=false;SelectTray(entry.PinKey,false);
+    };
+    button.MouseRightButtonUp+=delegate(object sender,MouseButtonEventArgs e){
+       e.Handled=true;popup.IsOpen=false;TrayMenu(entry.PinKey,true);
+    };
+ }
  static bool InPopupBounds(FrameworkElement item,Point screenPoint){
     if(!item.IsVisible||PresentationSource.FromVisual(item)==null)return false;
     var p=item.PointFromScreen(screenPoint);
@@ -64,17 +118,27 @@ public partial class Dock {
     if(anchor==null||!anchor.slot.IsVisible)return;
     var target=anchor.slot;
     var popup=overflow=new Popup{StaysOpen=true,AllowsTransparency=true,PlacementTarget=target,Placement=PlacementMode.Top};
-    var list=DockTray.Hidden;
+    var list=Widgets.OverflowItems();
     int cols=Math.Min(6,Math.Max(1,(int)Math.Ceiling(Math.Sqrt(list.Count*1.35))));
+    // Keep the icons out of the shadow effect's offscreen surface. In
+    // particular, don't resample the entire popup on each hover frame.
+    var surface=new Grid{UseLayoutRounding=true,SnapsToDevicePixels=true,Background=Brushes.Transparent};
     var grid=new UniformGrid{Columns=cols,Margin=new Thickness(9)};
-    var panel=new GlassPlate(Looks.Now.radius,true){Child=grid,Background=Brushes.Transparent,Opacity=0};
+    var panel=new GlassPlate(Looks.Now.radius,true){Background=Brushes.Transparent,Opacity=0,IsHitTestVisible=false};
+    grid.SetBinding(UIElement.OpacityProperty,new System.Windows.Data.Binding("Opacity"){Source=panel});
+    surface.Children.Add(panel);surface.Children.Add(grid);
+    var symbolInk=new SolidColorBrush(ink.Brush.Color);
     foreach(var entry in list){
-       var art=IconStore.Get(entry.Key);
-       var src=art??entry.Icon;
-       FrameworkElement glyph=src==null?Skin.Mark("\uECAA",24,"#606064"):Icon(src,art==null?32:34,entry.Name);
+       var art=Widgets.Theme(entry.Key);
+       FrameworkElement glyph;
+       if(art!=null)glyph=AppArtwork.WidgetTheme(art,34);
+       else if(entry.Icon is System.Windows.Media.Imaging.BitmapSource&&Looks.data.frames&&Widgets.Follow(entry.Key))
+           glyph=AppArtwork.NativeTile(entry.PopupImage??(System.Windows.Media.Imaging.BitmapSource)entry.Icon,34);
+       else if(entry.Icon!=null)glyph=AppArtwork.TrayGlyph(entry.PopupImage??entry.Icon,40,Widgets.IsButton(entry.Key)?symbolInk:null);
+       else glyph=Icon(null,32,entry.Name);
        glyph.HorizontalAlignment=HorizontalAlignment.Center;glyph.VerticalAlignment=VerticalAlignment.Center;
        // Keep the hit area fixed; only the original image scales on hover.
-       var b=new Grid{Width=46,Height=46,Background=Brushes.Transparent,ToolTip=entry.Name,Cursor=Cursors.Hand};
+       var b=new Grid{Width=46,Height=46,Background=Brushes.Transparent,Cursor=Cursors.Hand};
        b.Children.Add(glyph);
        var zoom=new ScaleTransform();glyph.RenderTransformOrigin=new Point(.5,.5);glyph.RenderTransform=zoom;
        Action<double> scale=delegate(double value){
@@ -85,14 +149,11 @@ public partial class Dock {
        };
        b.MouseEnter+=delegate{scale(1.13);};
        b.MouseLeave+=delegate{scale(1);};
-       b.MouseUp+=delegate(object o,MouseButtonEventArgs e){
-          bool right=e.ChangedButton==MouseButton.Right;popup.IsOpen=false;
-          e.Handled=true;entry.Click(right);
-       };grid.Children.Add(b);
+       BindTrayEntry(b,popup,entry);grid.Children.Add(b);
     }
     if(list.Count==0){var wait=Skin.Label("暂无隐藏图标",13);wait.Margin=new Thickness(10);grid.Children.Add(wait);}
     double z=Math.Min(1.35,Math.Max(.88,k));
-    var host=new Border{Child=panel,Padding=new Thickness(12),LayoutTransform=new ScaleTransform(z,z)};
+    var host=new Border{Child=surface,Padding=new Thickness(12),LayoutTransform=new ScaleTransform(z,z)};
     host.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
     popup.Child=host;
     popup.HorizontalOffset=(target.ActualWidth*k-host.DesiredSize.Width)/2;
@@ -112,7 +173,13 @@ public partial class Dock {
     panel.Loaded+=delegate{
        if(!popup.IsOpen||panel.ActualWidth<1||panel.ActualHeight<1)return;
        if(!new LiveLens(panel).PaintPopup()){popup.IsOpen=false;return;}
-       panel.MaterialChanged+=delegate{if(panel.Background is ImageBrush)panel.Opacity=1;};
+       panel.MaterialChanged+=delegate{
+          if(panel.Background is ImageBrush){
+             bool white=Looks.data.whiteDivider??panel.PreferWhiteInk(grid,null);
+             symbolInk.Color=white?Colors.White:Colors.Black;
+             panel.Opacity=1;
+          }
+       };
        Shell.Later(320,delegate{if(popup.IsOpen)panel.Opacity=1;});
        timer.Start();
     };

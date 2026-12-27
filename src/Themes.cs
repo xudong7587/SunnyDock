@@ -43,7 +43,8 @@ public partial class Settings {
     });
  }
  static bool DynamicKey(string key){
-    return key=="cw"||key=="clock"||key=="date"||(key??"").StartsWith("tray:cwusagereporter",StringComparison.OrdinalIgnoreCase);
+    return String.Equals(key,"cw",StringComparison.OrdinalIgnoreCase)||
+       (key??"").StartsWith(Widgets.Reporter,StringComparison.OrdinalIgnoreCase);
  }
  static string SeriesName(DockTheme series){return String.IsNullOrWhiteSpace(series.Name)?"未命名主题":series.Name;}
  void OpenWorkroom(){
@@ -81,21 +82,24 @@ public partial class Settings {
     var scroll=new ScrollViewer{HorizontalScrollBarVisibility=ScrollBarVisibility.Hidden,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,Content=strip,Height=66};
     scroll.PreviewMouseWheel+=delegate(object o,MouseWheelEventArgs e){scroll.ScrollToHorizontalOffset(scroll.HorizontalOffset-Math.Sign(e.Delta)*104);e.Handled=true;};
     var all=new List<DockApp>{null};all.AddRange(Shell.apps.Where(a=>!DynamicKey(a.Key)));
-    all.Add(new DockApp{Key="up",Name="隐藏图标"});
-    all.Add(new DockApp{Key="control",Name="快速设置"});
+    foreach(string key in new[]{"up","control","clock","date"})
+       all.Add(new DockApp{Key=key,Name=Widgets.Name(key)});
     foreach(var entry in Shell.tray.Concat(DockTray.Hidden).Where(a=>!DynamicKey(a.Key)&&!String.IsNullOrEmpty(a.Key)))
-       if(!all.Any(i=>i!=null&&i.Key==entry.Key))all.Add(new DockApp{Key=entry.Key,Name=entry.Name,Icon=entry.Icon});
+       if(!all.Any(i=>i!=null&&i.Key==entry.Key))all.Add(new DockApp{Key=entry.Key,Name=entry.Name,Icon=entry.PopupImage??entry.Icon});
     if(target!=null&&!all.Any(a=>a!=null&&SameIcon(a.Key,target.Key)))all.Add(target);
     var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     foreach(var a in all){
        string id=a==null?"win":a.Key;
        if(!seen.Add(LocalStudio.Canonical(id)))continue;
        bool selected=SameIcon(id,TargetKey);
-       FrameworkElement glyph=Dock.Art(a,40);
-       if(a!=null&&a.Key.StartsWith("tray:")){
-          var img=IconStore.Get(a.Key)??a.Icon;
-          if(img!=null)glyph=new Image{Source=img,Width=36,Height=36,Stretch=Stretch.Uniform};
-       }
+       FrameworkElement glyph;
+       bool widget=Widgets.IsButton(id);
+       var theme=widget?IconStore.Get(id):id.StartsWith("tray:",StringComparison.OrdinalIgnoreCase)?Widgets.Theme(id):null;
+       if(theme!=null)glyph=AppArtwork.WidgetTheme(theme,40);
+       else if(id=="clock"||id=="date")glyph=Face(id=="date",id=="date"?Looks.data.date:Looks.data.clock,40);
+       else if(id.StartsWith("tray:",StringComparison.OrdinalIgnoreCase)&&a.Icon!=null)
+           glyph=AppArtwork.TrayGlyph(a.Icon,40,widget?B(Ink):null);
+       else glyph=Dock.Art(a,40);
        var b=Skin.Hit(glyph,delegate{Open(1,a);},selected?"#DCEBFF":"#00FFFFFF","#E4ECF7",13);
        b.Width=b.Height=56;b.Margin=new Thickness(0,0,6,0);
        b.ToolTip=a==null?"开始":a.Name;AutomationProperties.SetName(b,b.ToolTip as string??"应用");
@@ -165,7 +169,7 @@ public partial class Settings {
     ShowPage();
     if(catalogLoading)AwaitCatalog(gallery);
     if(error!=null){empty.Text="无法读取本机主题";empty.ToolTip=error;}
-    var note=T("主题只改变 SunnyDock 内的图标。用量、时钟和日历保持实时更新。",12,Mute);
+    var note=T("主题只改变 SunnyDock 内的图标。右侧按钮可在「小组件」中分别设置是否跟随主题。",12,Mute);
     note.Margin=new Thickness(4,11,0,0);content.Children.Add(note);
  }
  void Choose(Border anchor){

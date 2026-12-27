@@ -16,7 +16,7 @@ public class DockDesign {
     public string[] Options=new string[0];
 }
 public class DockTheme {
-    public string Name,Style;
+    public string Name,Style,LayoutPrompt;
     public List<DockDesign> Icons=new List<DockDesign>();
 }
 
@@ -58,7 +58,7 @@ public static partial class LocalStudio {
         public string[] Aliases,Names;
         internal ImageSource Source;
     }
-    static bool Reporter(string text)
+    internal static bool Reporter(string text)
     {
         return !String.IsNullOrEmpty(text) && (text.IndexOf("cwusagereporter",StringComparison.OrdinalIgnoreCase)>=0
             || text.IndexOf("CW Usage Reporter",StringComparison.OrdinalIgnoreCase)>=0
@@ -66,8 +66,9 @@ public static partial class LocalStudio {
             || text.IndexOf("CW Token",StringComparison.OrdinalIgnoreCase)>=0
             || text.Equals("CW",StringComparison.OrdinalIgnoreCase));
     }
-    static bool Editable(string k){
-        return !String.IsNullOrWhiteSpace(k)&&k!="cw"&&k!="date"&&k!="clock"&&!(k.StartsWith("tray:",StringComparison.OrdinalIgnoreCase)&&Reporter(k));
+    internal static bool Editable(string k){
+        return !String.IsNullOrWhiteSpace(k)&&!String.Equals(k,"cw",StringComparison.OrdinalIgnoreCase)&&
+            !(k.StartsWith("tray:",StringComparison.OrdinalIgnoreCase)&&Reporter(k));
     }
     static string AssetPath(string name){
         if(String.IsNullOrEmpty(name)||!Regex.IsMatch(name,@"\A[a-zA-Z0-9_-]{1,96}\.png\z"))throw new IOException("图标名称无效。");
@@ -105,7 +106,9 @@ public static partial class LocalStudio {
     }
     public static BitmapSource Original(Item item){
         if(item.Source is BitmapSource)return (BitmapSource)item.Source;
-        var view=AppArtwork.Create(item.Id,item.Source,256,false,false);
+        FrameworkElement view;
+        if(item.Id=="clock"||item.Id=="date")view=new MacClock(item.Id=="date"){Width=256,Height=256};
+        else view=AppArtwork.Create(item.Id,item.Source,256,false,false);
         view.Measure(new Size(256,256));view.Arrange(new Rect(0,0,256,256));view.UpdateLayout();
         var b=new RenderTargetBitmap(256,256,96,96,PixelFormats.Pbgra32);
         b.Render(view);b.Freeze();return b;
@@ -115,14 +118,24 @@ public static partial class LocalStudio {
         Looks.data.art=next;
         try{Write(Path.Combine(Shell.Dir,"glass.json"),Utf8.GetBytes(json.Serialize(Looks.data)));}
         catch{Looks.data.art=old;throw;}
-        Looks.revision++;if(!Shell.StudioTesting)Shell.Refresh();
+        Looks.revision++;
+        foreach(var view in Shell.views)view.Populate();
     }
     public static void Assign(string key,string asset){
         if(!Editable(key))return;
         var next=new Dictionary<string,string>(Looks.data.art);
         if(asset!=null&&Thumb(asset)==null)throw new IOException("找不到这枚图标，请重新选择。");
         SetGroup(next,key,asset);
-        Commit(next);
+        // A direct assignment is an explicit choice, unlike applying a whole
+        // series, which must respect each widget's default/theme switch.
+        if(!Widgets.IsButton(key)){Commit(next);return;}
+        bool old;
+        bool had=Looks.data.widgetThemes.TryGetValue(key,out old);
+        Looks.data.widgetThemes[key]=asset!=null;
+        try{Commit(next);}catch{
+            if(had)Looks.data.widgetThemes[key]=old;else Looks.data.widgetThemes.Remove(key);
+            throw;
+        }
     }
     public static int Apply(DockTheme theme){
         var next=new Dictionary<string,string>(Looks.data.art);
@@ -157,6 +170,47 @@ public static partial class LocalStudio {
         string file=SeriesPath(theme.Name);
         Write(file,Utf8.GetBytes(json.Serialize(theme)));
     }
+    // The bundled set predated prompt storage. This describes its artwork,
+    // not the user's last editor preset or a recovered generation record.
+    internal const string StarterStyle="正面平视的 macOS Dock 风格应用图标。每格一枚饱满的连续圆角方形底板，边长约为画格的 86%，四角圆润一致。"
+        +"底板正面平整，边缘略微隆起，左上方柔光沿上沿形成细而克制的亮边。底板使用柔白或取自主色的浅色渐变，保留细腻的明暗层次。"
+        +"完整保留原 Logo 的轮廓、比例、负空间与品牌色。主体居中，宽或高约占底板的 72% 至 80%，像贴在底板上的浅浮雕，边缘轻微倒角，右下方有紧贴轮廓的柔和短阴影。"
+        +"工具类应用保留原有物件轮廓，简化为清晰的几何色块。每格仅一个视觉主体，底板外完全透明，不画额外边框、角标、场景或第二层底板。三款保持相同视角、底板比例、光源和主体识别特征，只微调浮雕和表面质感。";
+    const string LegacyStarterStyle="圆润的立体应用图标，柔和高光、细腻阴影，保留应用标识与原有配色。";
+    // Installation used to load a mapping without a Studio series. Import
+    // its portable keys once, independently of the live map and editor draft.
+    internal static void EnsureStarterTheme(){
+        const string name="马克吐温";
+        string marker=Path.Combine(Root,"starter-theme-v2");
+        string source=Path.Combine(Files,"index.json");
+        if(File.Exists(marker)||!File.Exists(source))return;
+        string path=SeriesPath(name);
+        if(File.Exists(Path.Combine(Root,"starter-theme-v1"))){
+            // Never resurrect deleted themes or replace a custom prompt.
+            if(File.Exists(path)){
+                var existing=Read(path);
+                if(existing.Name==name&&existing.Style==LegacyStarterStyle){
+                    var bundled=json.Deserialize<Dictionary<string,string>>(File.ReadAllText(source,Utf8));
+                    int matches=existing.Icons.Where(i=>i!=null&&i.Key!=null&&bundled.ContainsKey(i.Key)&&
+                        bundled[i.Key]==i.Asset).Select(i=>i.Asset).Distinct().Take(12).Count();
+                    if(matches==12){existing.Style=StarterStyle;SaveSeries(existing);}
+                }
+            }
+        }else if(!File.Exists(path)&&!Themes().Any(t=>t.Name=="马克·吐温"||t.Name=="马克 吐温")){
+            var map=json.Deserialize<Dictionary<string,string>>(File.ReadAllText(source,Utf8));
+            var theme=new DockTheme{Name=name,Style=StarterStyle};
+            foreach(var item in map){
+                if(!Editable(item.Key)||Widgets.IsDynamic(item.Key)||!File.Exists(AssetPath(item.Value)))continue;
+                var group=index.Lookup(item.Key);
+                string label=group!=null?group.Item.Name:item.Key.StartsWith("file:")?Path.GetFileNameWithoutExtension(item.Key.Substring(5)):item.Key;
+                theme.Icons.Add(new DockDesign{Key=item.Key,Title=label,Asset=item.Value});
+            }
+            if(theme.Icons.Count==0)return;
+            SaveSeries(theme);
+        }
+        // Remember an intentional later rename or deletion across upgrades.
+        Write(marker,Utf8.GetBytes(name));
+    }
     public static void Archive(DockTheme theme){
         string file=SeriesPath(theme.Name);
         if(!File.Exists(file)||!String.Equals(Read(file).Name,theme.Name,StringComparison.Ordinal))
@@ -178,6 +232,7 @@ public static partial class LocalStudio {
     public static void Initialize(){
         try{Observe();}catch(Exception e){Shell.Log("Catalog "+e.GetType().Name);}
         if(attempted)return;
+        if(!Shell.StudioTesting)try{EnsureStarterTheme();}catch(Exception e){Shell.Log("Starter theme: "+e.GetType().Name);}
         string file=Path.Combine(Root,"transfer","bundle.json"),marker=Path.Combine(Root,"transferred");
         if(File.Exists(marker)||!File.Exists(file)){attempted=true;return;}
         if(!StartCatalog.Ready){StartCatalog.Snapshot();return;}

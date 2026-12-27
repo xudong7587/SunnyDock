@@ -21,7 +21,9 @@ internal static class DockWorkArea {
         public Rect rect;public IntPtr param;
     }
     delegate bool WindowCallback(IntPtr h,IntPtr data);
-    [DllImport("user32")] static extern bool EnumWindows(WindowCallback cb,IntPtr data);
+    [DllImport("user32")] static extern bool EnumThreadWindows(uint thread,WindowCallback cb,IntPtr data);
+    [DllImport("kernel32")] static extern uint GetCurrentThreadId();
+    internal static uint OwnerThread {get{return GetCurrentThreadId();}}
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern bool SetProp(IntPtr h,string name,IntPtr value);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr GetProp(IntPtr h,string name);
@@ -114,9 +116,11 @@ internal static class DockWorkArea {
             }finally{busy=false;}
         }
     }
-    public static void Watch(Process parent){
+    public static void Watch(Process parent,uint ownerThread){
         var bars=new Dictionary<IntPtr,Spacer>();
         var windows=new List<IntPtr>();
+        var live=new HashSet<IntPtr>();
+        var retired=new List<IntPtr>();
         var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(65)};
         var frame=new DispatcherFrame();
         var elapsed=Stopwatch.StartNew();
@@ -129,13 +133,15 @@ internal static class DockWorkArea {
                     long now=elapsed.ElapsedMilliseconds;
                     if(now>=rescan||windows.Count==0){
                         rescan=now+1050;windows.Clear();
-                        EnumWindows(delegate(IntPtr h,IntPtr state){
+                        // Only the Dock UI thread publishes window heights.
+                        // Never traverse every other application's windows.
+                        EnumThreadWindows(ownerThread,delegate(IntPtr h,IntPtr state){
                             int id;GetWindowThreadProcessId(h,out id);
                             if(id==parentId&&GetProp(h,Property)!=IntPtr.Zero)windows.Add(h);
                             return true;
                         },IntPtr.Zero);
                     }
-                    var live=new HashSet<IntPtr>();
+                    live.Clear();
                     foreach(var h in windows){
                         int id;GetWindowThreadProcessId(h,out id);
                         if(id!=parentId){rescan=0;continue;}
@@ -148,9 +154,15 @@ internal static class DockWorkArea {
                         if(!bars.TryGetValue(monitor,out spacer))bars[monitor]=spacer=new Spacer(info.bounds);
                         spacer.Set(info,height,now);
                     }
-                    foreach(var monitor in new List<IntPtr>(bars.Keys))if(!live.Contains(monitor)){
+                    retired.Clear();
+                    foreach(var monitor in bars.Keys)if(!live.Contains(monitor))retired.Add(monitor);
+                    foreach(var monitor in retired){
                         bars[monitor].Dispose();bars.Remove(monitor);
                     }
+                    // Avoid polling at animation rate after login. The HWND
+                    // property always contains the latest requested height.
+                    if(now>=3000&&timer.Interval.TotalMilliseconds<200)
+                        timer.Interval=TimeSpan.FromMilliseconds(220);
                 }catch(Exception ex){Shell.Log("Work area: "+ex.Message);frame.Continue=false;}
             };
             timer.Start();

@@ -32,21 +32,42 @@ function matchAppRows(items, name, id) {
   return selected ? [selected] : rows;
 }
 function matchModeFor(style) {
-  if (/(?:不使用|不用|不要|禁止|避免|不加|去掉|不出现|无)\s*(?:任何|完整的|品牌|品牌的)?\s*(?:logo|商标|标志)|no logos?\b/i.test(style)) return 'off';
-  if (/品牌色.{0,12}(?:只|仅|点缀)|[5５]\s*[%％]\s*以内|仅取色/.test(style)) return 'palette';
-  if (/(?:保留|还原|保持|中央|中心|主体为).{0,12}(?:logo|标志|品牌轮廓)|central.{0,12}logo/i.test(style)) return 'shape';
-  if (/物件|机身|拟物|小标签|铭牌|实物|实体物品|skeuomorph/i.test(style)) return 'accent';
-  return 'motif';
+  return logoMode(style);
 }
-function matchCandidates(items) {
+// An open job can outlive a theme edit. Keep the original sheet and its
+// selection, but let an automatic reference mode follow the new prompt.
+function matchRefresh(task,hasReference){
+  const theme=dockSnap.themes.find(t=>t.id===task.theme);
+  const style=theme?.style?.trim();
+  if(!style || (style===task.style?.trim()&&themeLayout(theme)===themeLayout(task)))return null;
+  return {mode:!hasReference?'off':task.explicitMode?task.mode:matchModeFor(style)};
+}
+function matchCandidates(items,descriptions={}) {
   return items.map(app => ({
     ...app, key:String(app.id), aliases:app.aliases || [],
-    description:app.description || 'Windows 应用「'+app.title+'」，保留原图标中具有辨识度的视觉特征。',
+    description:descriptions[app.id]?.trim() || app.description || 'Windows 应用「'+app.title+'」，保留原图标中具有辨识度的视觉特征。',
     logo:app.image || app.master ? {sha256:app.image || app.master, source:app.image?'Windows 原图':'Dock 当前图标'} : null
   }));
 }
+// Count only the requested themes and only saved artwork. A picked draft
+// or another theme's applied image must not hide an unfinished item.
+function matchDesignGaps(suggestions,themes,queue) {
+  const sets=themes.map(t=>new Set(t.items));
+  const gaps=new Map();
+  for(const app of suggestions) {
+    app.missing=sets.reduce((n,set)=>n+Number(!set.has(app.id)),0);
+    if(app.missing)gaps.set(app.id,app);
+  }
+  const next=queue ? queue.map(entry=>gaps.get(entry.item)).find(Boolean) : gaps.values().next().value;
+  return {count:gaps.size,next};
+}
 function matchCopy(job) {
   return job && JSON.parse(JSON.stringify(job));
+}
+// A tray entry can inherit in one theme and require artwork in another.
+// Use the same subset for the cost notice and the worker queue.
+function initialMatchQueue(plan) {
+  return plan.filter(task=>!task.matched);
 }
 function confirmMatch(name,plan,asset) {
   const uploads = asset && plan.some(t => !['palette','off'].includes(t.mode));
@@ -68,41 +89,52 @@ async function matchUpload(data) {
 }
 async function dockMatch(op,data={}) {
   if (op === 'List') {
-    const {items,themes,workers} = await dockCall('list');
-    const sets = await Promise.all(themes.map(async theme => {
-      const {icons} = await dockCall('referenceIcons',{theme:theme.id});
-      return {...theme, style:theme.style||'', logoMode:matchModeFor(theme.style),
-        items:Object.keys(icons).map(Number), preview:Object.values(icons).filter(Boolean).slice(0,3)};
-    }));
-    return {items, themes:sets, workers, suggestions:matchCandidates(items), job:matchCopy(recoverMatch(data.ticket))};
+    const {items,themes,workers,descriptions} = await dockCall('list');
+    const sets = themes.map(theme=>({...theme,style:theme.style||'',logoMode:matchModeFor(theme.style)}));
+    const job=matchCopy(recoverMatch(data.ticket));
+    if(job)for(const task of job.plan)task.refresh=matchRefresh(task,job.hasReference);
+    return {items, themes:sets, workers, suggestions:matchCandidates(items,descriptions), job};
   }
   if (op === 'Start') {
     const {items,themes} = await dockCall('list');
     const matches = matchAppRows(items,data.name,data.item);
     if (matches.length !== 1) throw Error('请从补图清单选择一个本机应用。');
-    const app = matches[0], description = data.description?.trim();
-    if (!description || description.length>300) throw Error('请填写 300 字以内的图标功能。');
+    const app = matches[0], description = data.description?.trim() || '', libraryOnly = data.libraryOnly===true;
     if (!data.themes?.length || new Set(data.themes).size!==data.themes.length) throw Error('请至少选择一套主题。');
+    const plan = data.themes.map(theme => {
+      const row = themes.find(t => t.id===theme);
+      if (!row) throw Error('找不到这套主题，请重新选择。');
+      if (row.items.includes(app.id)) throw Error('「'+row.name+'」已包含这个图标。');
+      const hit=trayMatch(row,app.id);
+      if (!hit && !libraryOnly && !row.style?.trim()) throw Error('请先保存主题及提示词。');
+      const task={theme,title:row.name,style:row.style,basePrompt:row.basePrompt,matched:!!hit};
+      if (hit && !hit.status) {
+        task.library=hit.asset;
+        task.automatic=true;
+      }
+      return task;
+    });
+    const queue=libraryOnly?[]:initialMatchQueue(plan);
+    if ((!description && queue.length) || description.length>300) throw Error('请填写 300 字以内的图标功能。');
     let asset = '';
-    if (data.logo) {
+    if (!libraryOnly && data.logo) {
       const source = items.find(item => String(item.id)===data.logo.key);
       if (!source || !data.logo.sha256 || ![source.image,source.master].includes(data.logo.sha256))
         throw Error('本机参考图已变更，请重新选择。');
       asset = data.logo.sha256;
-    } else if (data.reference) asset = await matchUpload(data.reference);
-    const plan = await Promise.all(data.themes.map(async theme => {
-      const row = themes.find(t => t.id===theme);
-      if (!row?.style?.trim()) throw Error('请先保存主题及提示词。');
-      const {icons} = await dockCall('referenceIcons',{theme});
-      if (icons[app.id]) throw Error('「'+row.name+'」已包含这个图标。');
-      const mode = asset ? data.logoModes?.[theme] || matchModeFor(row.style) : 'off';
+    } else if (queue.length && data.reference) asset = await matchUpload(data.reference);
+    for(const task of plan){
+      const mode = asset ? data.logoModes?.[task.theme] || matchModeFor(task.style) : 'off';
       if (!Object.hasOwn(referenceStrategies,mode)) throw Error('参考方式无效。');
-      return {theme,title:row.name,style:row.style,mode};
-    }));
-    if (!confirmMatch(app.title,plan,asset)) throw Error('已取消生成。');
-    plan.forEach(task=>confirmedMatchTasks.add(task));
+      task.mode=mode;
+      task.explicitMode=!!(asset&&data.logoModes?.[task.theme]);
+    }
+    if (queue.length) {
+      if (!confirmMatch(app.title,queue,asset)) throw Error('已取消生成。');
+      queue.forEach(task=>confirmedMatchTasks.add(task));
+    }
     const job = {ticket:crypto.randomUUID(),item:app.id,name:app.title,description,
-      logo:data.logo,asset,hasReference:!!asset,plan};
+      logo:libraryOnly?undefined:data.logo,asset,hasReference:!!asset,plan,libraryOnly};
     rememberMatch(job);
     return matchCopy(job);
   }
@@ -110,18 +142,25 @@ async function dockMatch(op,data={}) {
   if (op==='Discard') { if (job) rememberMatch(null); return {}; }
   if (!job) throw Error('本次匹配已结束，请重新开始。');
   if (op==='Generate') {
+    if (job.libraryOnly) throw Error('本次仅从主题图库选图。');
     const task = job.plan.find(t => t.theme===data.theme);
     if (!task || data.replace!==task.file) throw Error('候选已更新，请刷新后重试。');
-    const mode = data.logoMode || task.mode;
+    if (task.matched && !data.manual) throw Error('已匹配对应软件，若需要新候选请手动生成。');
+    const src=dockTheme(task.theme),style=src.style?.trim(),basePrompt=themeLayout(src);
+    if(!style)throw Error('请先保存主题及提示词。');
+    const mode = data.logoMode || matchRefresh(task,job.hasReference)?.mode || task.mode;
+    const explicitMode=!!(job.hasReference&&(data.logoMode||task.explicitMode));
     if (!Object.hasOwn(referenceStrategies,mode)) throw Error('参考方式无效。');
     if (!confirmedMatchTasks.delete(task) && !confirmMatch(job.name,[{mode}],job.asset)) throw Error('已取消生成。');
-    const {file,options} = await dockCall('make',{title:job.name,style:task.style,description:job.description,
+    const {file,options} = await dockCall('make',{id:job.item,theme:task.theme,title:job.name,style,description:job.description,
       mode,asset:mode==='off'?'':job.asset});
     if (recoverMatch(job.ticket)!==job) throw Error('匹配已结束。');
     if (!file || options?.length!==3 || !options.every(Boolean)) throw Error('没有收到三枚完整候选。');
-    Object.assign(task,{file,options,mode});
+    Object.assign(task,{file,options,mode,style,basePrompt,explicitMode});
+    delete task.library;
+    delete task.automatic;
     rememberMatch(job);
-    return {file,mode};
+    return {file,mode,style,basePrompt,explicitMode};
   }
   if (op==='Save') {
     const choices=data.choices;
@@ -132,21 +171,41 @@ async function dockMatch(op,data={}) {
       throw Error('本机应用清单已变化，请重新匹配。');
     // Prepare all rows against their latest version before changing any set.
     // An interrupted multi-save can resume without overwriting a newer icon.
-    const updates = await Promise.all(choices.map(async ({theme,file,index})=>{
+    const updates = await Promise.all(choices.map(async ({theme,file,index,library,automatic})=>{
       const task=job.plan.find(t=>t.theme===theme);
-      if (!file || task?.file!==file || ![0,1,2].includes(index)) throw Error('候选图与主题不匹配。');
-      const image=task.options[index];
+      if (!task || (file && file!==task.file)) throw Error('候选图与主题不匹配。');
+      let image;
+      if (library!==undefined) {
+        if (automatic) {
+          const hit=trayMatch(dockTheme(theme),job.item);
+          if(!hit||hit.status||hit.asset!==library)throw Error('自动匹配已变更，请重新选择。');
+        }
+        if (index!==undefined || !themeAssets(dockTheme(theme)).has(library))
+          throw Error('所选图片已不在本主题图库，请重新选择。');
+        image=library;
+      } else {
+        if (!file || ![0,1,2].includes(index)) throw Error('候选图与主题不匹配。');
+        image=task.options[index];
+      }
       const {icons,details,name,style,version}=await dockCall('openTheme',{theme});
       if (icons[job.item] && icons[job.item]!==image) throw Error('「'+name+'」已有其他图标，请重新载入。');
       const rows=Object.fromEntries(Object.entries(icons).map(([id,image])=>
-        [id,{image,description:details?.[id]?.description || ''}]));
-      rows[job.item]={image,description:job.description};
+        [id,{image,description:details?.[id]?.description || '',file:details?.[id]?.file}]));
+      // Keep this row's own candidates, even when reusing a different design.
+      rows[job.item]={image,description:job.description,
+        file:task.file||supplementList(dockTheme(theme))[job.item]?.file||null};
       return {edit:icons[job.item]!==image && {theme,version,name,style,rows},
         result:{theme,name,count:Object.keys(rows).length,image}};
     }));
     const results=[];
     for (const {edit,result} of updates) {
-      try {if (edit) await dockCall('editTheme',edit);}
+      try {
+        if (edit) {
+          const saved=await dockCall('editTheme',edit);
+          result.items=Object.keys(saved.icons).map(Number);
+          result.count=result.items.length;
+        }
+      }
       catch(error){throw Error('已完成 '+results.length+' 套。「'+result.name+'」保存失败，当前候选已保留。'+error.message);}
       results.push(result);
     }
@@ -186,7 +245,7 @@ function createMatchPage(scope) {
       if (!job) sessionStorage.removeItem(storageKey);
       else sessionStorage.setItem(storageKey, JSON.stringify({
         ticket:job.ticket,
-        choices:job.plan.map(({theme, file, index, skip, nextMode}) => ({theme, file, index, skip, nextMode}))
+        choices:job.plan.map(({theme, file, index, library, automatic, skip, nextMode}) => ({theme, file, index, library, automatic, skip, nextMode}))
       }));
     } catch { /* Restricted browser storage still supports in-page navigation. */ }
   }
@@ -417,7 +476,9 @@ function createMatchPage(scope) {
   const footer = el('footer', undefined, 'match-actions'), total = el('span', undefined, 'muted');
   const start = el('button', '生成候选', 'btn primary');
   start.type = 'submit';
-  footer.append(total, start);
+  const reuse = button('从主题选图',()=>beginMatch(true));
+  reuse.title = '直接使用每套主题已有的图片，不调用图像服务';
+  footer.append(total, reuse, start);
   form.append(inputs, targets, footer);
   let rows = [];
 
@@ -429,25 +490,41 @@ function createMatchPage(scope) {
   function refreshSelection() {
     const name = sameName(title.value);
     const matches = matchAppRows(catalog.items,title.value,selectedItem);
-    let available = 0, selected = 0;
+    const item=matches.length===1?matches[0]:null;
+    const isTray=item?.kind==='tray'||item?.kind==='hidden';
+    let available = 0, selected = 0, needsStyle = false, generateCount = 0;
     for (const {check, summary, theme, wanted, mode} of rows) {
-      const reason = !theme.style.trim() ? '请先编辑主题并保存提示词'
-        : matches.length > 1 ? '请先区分同名应用'
+      const reason = matches.length > 1 ? '请先区分同名应用'
         : theme.items.includes(matches[0]?.id) ? '已包含此图标' : '';
-      mode.hidden = !(selectedLogo || reference) || !!reason;
+      const hit=item&&trayMatch(theme,item.id);
+      mode.hidden = !(selectedLogo || reference) || !!reason || !!hit || !theme.style.trim();
       mode.disabled = pending || mode.hidden;
       check.checked = !reason && wanted;
       check.disabled = !!reason || pending;
-      summary.textContent = reason || theme.items.length+' 个图标';
+      summary.textContent = reason || (hit ? (hit.status?'状态图标，需确认沿用 ':'自动沿用 ')+hit.name :
+        isTray ? '未匹配，请从本主题选图' : !theme.style.trim() ? '仅可从本主题选图' : theme.items.length+' 个图标');
       if (!reason) available++;
-      if (check.checked) selected++;
+      if (check.checked) {
+        selected++;
+        if (!hit) {
+          generateCount++;
+          if(!theme.style.trim()) needsStyle=true;
+        }
+      }
     }
     all.disabled = pending || !available;
     all.textContent = selected && selected === available ? '取消全选' : '全选';
-    start.disabled = pending || logoLoading || !selected || matches.length!==1;
-    total.textContent = selected ? `已选 ${selected} 套主题，共 ${selected*3} 个候选` : '请选择要补充图标的主题';
+    reuse.disabled = pending || !selected || matches.length!==1;
+    start.disabled = reuse.disabled || (logoLoading && generateCount>0) || needsStyle;
+    start.textContent=selected&&!generateCount?'查看匹配结果':isTray&&selected?'生成未匹配项':'生成候选';
+    description.required=!!generateCount;
+    total.textContent = selected ? `已选 ${selected} 套主题`+(needsStyle?' · 生成前请先保存提示词':
+      generateCount?` · 可生成 ${generateCount*3} 个候选`:' · 无需生成') : '请选择要补充图标的主题';
     hint.textContent = name && !matches.length ? '未找到本机应用，请从补图清单选择。' :
-      matches.length>1 ? '有同名应用，请从补图清单选择。' : available ? '沿用各主题的提示词，每套生成 3 个候选。' : '当前没有可补充的主题。';
+      matches.length>1 ? '有同名应用，请从补图清单选择。' : !available ? '当前没有可补充的主题。' :
+      isTray ? '托盘优先沿用本主题的软件图标。未匹配的可手动选图，状态图标需确认后才会替换。' :
+      '可直接复用主题中的图片，也可按各主题的提示词生成候选。';
+    updateSuggestions();
   }
   // Recommendations describe applications. They never create placeholder icons
   // or change the contents of a theme until a candidate has been saved.
@@ -465,9 +542,9 @@ function createMatchPage(scope) {
   const browse = button('补图清单', showSuggestions);
   const advance = button('', () => useSuggestion(nextSuggestion), 'inline-link');
   const progress = el('small', undefined, 'muted');
-  let suggestions = [], nextSuggestion, suggestedText = '';
+  let suggestions = [], nextSuggestion, suggestedText = '', designQueue, targetName = '';
   if (scope === 'dock') {
-    suggest.append(custom,browse,advance,progress);
+    suggest.append(button('批量补图',()=>matchIcon({theme:rows.find(r=>r.wanted)?.theme.id})),custom,browse,advance,progress);
     inputs.firstElementChild.after(suggest);
   }
   function syncDescription() {
@@ -478,18 +555,24 @@ function createMatchPage(scope) {
     }
   }
   function prepareSuggestions() {
-    if (scope !== 'dock') return;
-    const themes = catalog.themes.filter(t => t.style.trim());
+    const notes=new Map(designQueue?.map(entry=>[entry.item,entry.description]));
+    const categories={app:'应用',tray:'托盘',hidden:'隐藏托盘',system:'系统按钮'};
     suggestions = (catalog.suggestions || []).map(app => {
-      const names = [app.title,...app.aliases].map(sameName);
-      const missing = themes.filter(t => !t.items.includes(app.id)).length;
-      return {...app,missing,names};
+      let description=notes.get(app.id);
+      if(description==null)try{description=localStorage.getItem('icon-description:dock:'+app.id)?.trim()}catch{}
+      return {...app,description:description||app.description,category:categories[app.kind]||'应用',
+        names:[app.title,...app.aliases].map(sameName)};
     });
-    const gaps = suggestions.filter(a=>a.missing);
-    nextSuggestion = gaps[0];
+  }
+  function updateSuggestions() {
+    const wanted=rows.filter(r=>r.wanted);
+    const themes=(wanted.length?wanted:rows).map(r=>r.theme);
+    const gaps=matchDesignGaps(suggestions,themes,designQueue);
+    nextSuggestion = gaps.next;
+    targetName=themes.length===1?'「'+themes[0].name+'」':themes.length+' 套主题';
     suggest.hidden = !suggestions.length || !themes.length;
-    progress.textContent = '覆盖 '+(suggestions.length-gaps.length)+' / '+suggestions.length+' 项 · '+themes.length+' 套主题';
-    advance.hidden = !nextSuggestion;
+    progress.textContent = targetName+' · 已设计 '+(suggestions.length-gaps.count)+' / '+suggestions.length+' · 未设计 '+gaps.count;
+    advance.hidden = !nextSuggestion || selectedItem===nextSuggestion.id;
     if (nextSuggestion) advance.textContent = '填入 '+nextSuggestion.title;
   }
   function useSuggestion(app) {
@@ -507,7 +590,7 @@ function createMatchPage(scope) {
     description.focus({preventScroll:true});
   }
   function showSuggestions() {
-    const content = dialog('补图清单');
+    const content = dialog(targetName+' · 补图清单');
     const filters = el('div', undefined, 'match-filters');
     const search = el('input'), batch = el('select'), status = el('select');
     search.type = 'search';
@@ -518,10 +601,9 @@ function createMatchPage(scope) {
     for (const [value,name] of [['','全部应用'],['original','Windows 原图'],['custom','已替换图标']]) {
       batch.add(new Option(name,value));
     }
-    status.add(new Option('待补','missing'));
+    status.add(new Option('未设计图标','missing'));
     status.add(new Option('全部','all'));
-    status.add(new Option('已齐全','done'));
-    if (!nextSuggestion) status.value = 'all';
+    status.add(new Option('已设计','done'));
     const count = el('small', undefined, 'muted'), choices = el('div', undefined, 'match-recipes sunny-scroll-area');
     count.setAttribute('role','status');
     filters.append(search,batch,status);
@@ -533,15 +615,17 @@ function createMatchPage(scope) {
         (status.value === 'all' || Boolean(app.missing) === (status.value === 'missing')) &&
         (!q || app.names.some(n=>n.includes(q)) || app.tags?.some(tag=>sameName(tag).includes(q)) ||
           sameName(app.description+app.category).includes(q)));
-      count.textContent = '共 '+shown.length+' 项 · 已齐全 '+
+      count.textContent = '显示 '+shown.length+' 项 · 已设计 '+
         suggestions.filter(app=>!app.missing).length+' / '+suggestions.length;
       choices.replaceChildren();
       for (const app of shown) {
         const pick = button('', () => useSuggestion(app), 'match-recipe');
         pick.setAttribute('aria-label','填入图标 '+app.title);
+        const icon=app.image||app.master;
+        if(icon)pick.append(image(icon));
         pick.append(el('strong',app.title),
-          el('small',app.missing ? '缺 '+app.missing+' 套' : '已齐全'),
-          el('span',app.aliases.length ? app.aliases.join(' · ') : app.description));
+          el('small',app.missing ? (app.missing===1?'未设计':'缺 '+app.missing+' 套') : '已设计'),
+          el('span',app.category+' · '+(app.aliases.length ? app.aliases.join(' · ') : app.description)));
         choices.append(pick);
       }
       if (!shown.length) choices.append(el('p','没有符合条件的图标，请更换关键词或筛选范围。','muted'));
@@ -556,14 +640,21 @@ function createMatchPage(scope) {
     const selected = new Set(rows.filter(r => r.wanted).map(r => r.theme.id));
     const first = !rows.length;
     const requested = prefill.themes?.map(Number) || (prefill.theme ? [Number(prefill.theme)] : null);
+    const previousItem=selectedItem;
+    if(requested||prefill.name||prefill.item)designQueue=prefill.queue;
+    if(prefill.gaps){
+      selectedItem=undefined;
+      title.value=description.value=suggestedText='';
+      resetFile();
+    }
     if (prefill.name || prefill.item) {
       selectedItem = Number(prefill.item) || undefined;
       const match = catalog.items.find(app=>app.id===selectedItem);
       if (match) prefill = {...prefill,name:match.title};
     }
-    if (prefill.name && prefill.name !== title.value) {
+    if (prefill.name && (prefill.name !== title.value || previousItem!==selectedItem || prefill.queue)) {
       title.value = prefill.name;
-      description.value = prefill.description || '';
+      description.value = suggestedText = prefill.description || '';
       resetFile();
     } else if (prefill.description) description.value = prefill.description;
     prepareSuggestions();
@@ -599,8 +690,8 @@ function createMatchPage(scope) {
       return entry;
     });
     syncLogo();
-    if (first && !requested) {
-      const row = rows.find(r => !r.check.disabled);
+    if (!requested && (first || !rows.some(r=>r.wanted))) {
+      const row = rows.find(r => !r.check.disabled && r.theme.style.trim())||rows.find(r => !r.check.disabled);
       if (row) row.wanted = true;
       refreshSelection();
     }
@@ -610,13 +701,13 @@ function createMatchPage(scope) {
   const resultName = el('h2'), details = el('p', undefined, 'muted'), caption = el('div');
   caption.append(resultName, details);
   const back = button('返回修改', async () => {
-    if (!confirm('结束本次匹配并返回修改？尚未保存的候选将不再显示。')) return;
+    if (!job.libraryOnly && !confirm('结束本次匹配并返回修改？尚未保存的候选将不再显示。')) return;
     back.disabled = true;
     try {
       await call('Discard', {ticket:job.ticket});
       const previous = job;
       selectedItem = previous.item;
-      for (const task of previous.plan) if (task.mode) modes.set(task.theme,task.nextMode || task.refresh?.mode || task.mode);
+      for (const task of previous.plan) if (task.nextMode||task.explicitMode) modes.set(task.theme,task.nextMode || task.mode);
       job = null;
       persist();
       notify();
@@ -643,7 +734,7 @@ function createMatchPage(scope) {
   results.append(summary, resultRows, actions);
   function selectionStatus() {
     const active = job.plan.filter(t => !t.skip);
-    const picked = active.filter(t => t.index !== undefined);
+    const picked = active.filter(t => t.index !== undefined || t.library);
     const remaining = job.plan.filter(t => t.busy || t.queued).length;
     back.disabled = !!remaining;
     selectedCount.textContent = (remaining ? `正在生成 ${remaining} 套 · ` : '')+`已选择 ${picked.length} / ${active.length} 套`;
@@ -652,6 +743,13 @@ function createMatchPage(scope) {
   }
   function paintTask(task) {
     const {row, theme, title} = task;
+    const src=dockSnap.themes.find(t=>t.id===theme);
+    const hit=src&&trayMatch(src,job.item);
+    if(task.automatic&&(!hit||hit.status||hit.asset!==task.library)){
+      delete task.library;
+      delete task.automatic;
+    }
+    task.refresh=matchRefresh(task,job.hasReference);
     const label = el('label'), use = el('input');
     use.type = 'checkbox';
     use.checked = !task.skip;
@@ -664,15 +762,32 @@ function createMatchPage(scope) {
     row.classList.toggle('match-skipped', !!task.skip);
     const caption = el('span');
     caption.append(el('strong', title));
+    if(task.file&&task.refresh)caption.append(el('small','旧提示词 · 可保留或重新生成','muted'));
     label.append(use, caption);
     const picks = el('div', undefined, 'match-options');
     picks.setAttribute('role', 'group');
     picks.setAttribute('aria-label', title+' 的候选图标');
-    const retry = button(task.busy ? '正在生成…' : task.refresh ? '按新提示词生成' : task.file ? '重新生成' : task.error ? '重试' : '继续生成', () => {
-      runTask(task);
+    const retry = button(task.busy ? '正在生成…' : task.refresh ? '按新提示词生成' : task.file ? '重新生成' : task.error ? '重试' : task.matched ? '单独生成' : '继续生成', () => {
+      runTask(task,true);
     });
     retry.disabled = !!(task.busy || task.queued);
-    let controls = retry;
+    const controls = el('div',undefined,'match-retry');
+    function chooseLibrary({asset}){
+      task.library=asset;
+      task.skip=false;
+      task.error='';
+      delete task.index;
+      delete task.automatic;
+      paintTask(task);
+      selectionStatus();
+      persist();
+    }
+    const fromTheme = themePickButton(job.name,()=>openThemeLibrary({
+      themeId:theme,title:job.name,selected:task.library,onPick:chooseLibrary
+    }));
+    fromTheme.setAttribute('aria-label','从「'+title+'」为「'+job.name+'」选择图标');
+    fromTheme.disabled=retry.disabled;
+    controls.append(fromTheme);
     if (job.hasReference && task.mode) {
       const fallback = task.refresh?.mode || task.mode;
       const select = strategySelect(title,task.nextMode || fallback);
@@ -690,22 +805,22 @@ function createMatchPage(scope) {
       }
       select.disabled = retry.disabled;
       select.onchange = () => {
-        task.nextMode = select.value===fallback ? undefined : select.value;
+          task.nextMode = select.value;
         updateMode();
         persist();
       };
       updateMode();
-      controls = el('div',undefined,'match-retry');
-      controls.append(select,retry);
+      controls.append(select);
     }
+    if (!job.libraryOnly&&src?.style?.trim()) controls.append(retry);
     if (task.file) {
       for (let i = 0; i < 3; i++) {
         const option = button('', () => {
           task.index = i;
+          delete task.library;
+          delete task.automatic;
           task.skip = false;
-          row.classList.remove('match-skipped');
-          use.checked = true;
-          for (const b of picks.children) b.setAttribute('aria-pressed', String(b === option));
+          paintTask(task);
           selectionStatus();
           persist();
         }, 'match-candidate');
@@ -721,19 +836,53 @@ function createMatchPage(scope) {
       }
     } else if (task.busy || task.queued) {
       picks.append(el('span', task.busy ? '正在生成…' : '等待生成…', 'muted'));
-    } else if (!task.error) picks.append(el('span', '上次请求未完成', 'muted'));
+    } else if (!task.library && hit) {
+      caption.append(el('small',hit.status?'状态图标，替换后可能看不到状态变化':'可沿用 '+hit.name,'muted'));
+      const useApp=button('沿用软件图标',()=>chooseLibrary(hit));
+      useApp.title='沿用「'+hit.name+'」';
+      controls.prepend(useApp);
+      const preview=button('',()=>chooseLibrary(hit),'match-candidate match-library-preview');
+      preview.title=useApp.title;
+      preview.setAttribute('aria-label',useApp.title);
+      preview.append(image(hit.asset));
+      picks.classList.add('match-only-library');
+      picks.append(preview);
+    } else if (!task.error && !task.library) picks.append(el('span',job.libraryOnly||task.matched?'从本主题的图库中选择一枚图标':'上次请求未完成','muted'));
+    if (task.library) {
+      const entry=src&&themeAssets(src).get(task.library);
+      if (entry) {
+        picks.classList.add(task.file?'match-with-library':'match-only-library');
+        const option=button('',()=>{
+          delete task.library;
+          delete task.automatic;
+          paintTask(task);
+          selectionStatus();
+          persist();
+        },'match-candidate match-library-preview');
+        option.disabled=retry.disabled;
+        option.setAttribute('aria-pressed','true');
+        option.setAttribute('aria-label','取消使用图库中的「'+entry.name+'」');
+        option.title='来自本主题 · '+entry.name+'（点击取消）';
+        option.append(image(task.library));
+        picks.append(option);
+        caption.append(el('small',task.automatic?'自动沿用 · '+hit.name:'本主题 · '+entry.name,'muted'));
+      } else {
+        delete task.library;
+        caption.append(el('small','图库已更新，请重新选择','match-error'));
+      }
+    }
     row.replaceChildren(label, picks, controls);
     if (task.error) {
       const feedback = el('p', task.error, 'match-error');
       feedback.setAttribute('role', 'alert');
       if (/API (Key|密钥)|配置.*图像服务/i.test(task.error)) {
-        feedback.append(' ', button('配置图片服务', () => window.chrome.webview.postMessage('configure'), 'inline-link'));
+        feedback.append(' ', button('配置图片服务', configureImages, 'inline-link'));
       }
       row.append(feedback);
     }
     row.dataset.theme = theme;
   }
-  async function runTask(task) {
+  async function runTask(task,manual=false) {
     const current = job;
     task.busy = true;
     task.queued = false;
@@ -742,12 +891,13 @@ function createMatchPage(scope) {
     selectionStatus();
     try {
       const response = await call('Generate', {ticket:current.ticket, theme:task.theme, replace:task.file,
-        refreshId:task.refresh?.id, logoMode:task.nextMode});
-      task.file = response.file;
-      if (response.mode) task.mode = response.mode;
+        logoMode:task.nextMode,manual});
+      Object.assign(task,response);
       delete task.nextMode;
       delete task.refresh;
       delete task.index;
+      delete task.library;
+      delete task.automatic;
     } catch (error) { task.error = error.message; }
     finally {
       task.busy = false;
@@ -767,31 +917,38 @@ function createMatchPage(scope) {
     description.value = job.description;
     root.replaceChildren(results, message);
     resultRows.replaceChildren();
+    const queue=fresh?initialMatchQueue(current.plan):[];
     for (const task of job.plan) {
       task.row = el('div', undefined, 'match-task');
-      task.queued = fresh;
+      task.queued = queue.includes(task);
       paintTask(task);
       resultRows.append(task.row);
     }
     selectionStatus();
-    notify('每套主题选一个图标。取消勾选可跳过该主题。'+
+    notify((job.libraryOnly?'从每套主题的图库中选一枚图标，不会调用图像服务。':'每套主题选一个图标。')+'取消勾选可跳过该主题。'+
       (job.hasReference?'更改参考方式后，点击生成按钮只重做该套。仅取配色或不用 Logo 时不发送原图。':''));
-    if (fresh) {
+    if (queue.length) {
       if (root.isConnected) root.scrollIntoView({block:'start'});
-      const queue = [...current.plan];
       async function worker() {
-        while (current === job && queue.length) await runTask(queue.shift());
+        dockJobs++;
+        try {while (current === job && queue.length) await runTask(queue.shift());}
+        finally {dockJobs--;}
       }
-      for (let i = 0; i < Math.min(catalog.workers, current.plan.length); i++) void worker();
+      for (let i = 0,n=Math.min(catalog.workers, queue.length); i<n; i++) void worker();
     }
   }
   async function saveChoices() {
-    const choices = job.plan.filter(t => !t.skip).map(({theme, file, index}) => ({theme, file, index}));
+    const choices = job.plan.filter(t => !t.skip).map(({theme, file, index, library, automatic}) => ({theme, file, index, library, automatic}));
     results.inert = true;
     save.disabled = true;
     notify('正在保存到主题…');
     try {
       const response = await call('Save', {ticket:job.ticket, choices});
+      for(const result of response.results){
+        const row=rows.find(r=>r.theme.id===result.theme);
+        if(row)row.theme.items=result.items||[...new Set([...row.theme.items,response.item])];
+      }
+      updateSuggestions();
       const done = el('div', undefined, 'match-done');
       done.append(el('h2', '已将「'+job.name+'」添加到 '+response.results.length+' 套主题'));
       for (const item of response.results) {
@@ -800,9 +957,9 @@ function createMatchPage(scope) {
         done.append(line);
       }
       const commands = el('footer', undefined, 'match-actions');
-      commands.append(button('继续匹配', () => open().then(()=>title.focus()).catch(fail)));
-      if (suggestions.length) commands.append(button('下一项待补图标', () => open({next:true}).catch(fail), 'btn primary'));
-      commands.append(button('查看我的主题', () => $('gallery').click(), suggestions.length ? 'mini-btn' : 'btn primary'));
+      commands.append(button('继续匹配', () => {designQueue=undefined;open().then(()=>title.focus()).catch(fail)}));
+      if (nextSuggestion) commands.append(button('下一项待补图标', () => open({next:true}).catch(fail), 'btn primary'));
+      commands.append(button('查看我的主题', () => $('gallery').click(), nextSuggestion ? 'mini-btn' : 'btn primary'));
       done.append(commands);
       root.replaceChildren(done);
       job = null;
@@ -818,24 +975,40 @@ function createMatchPage(scope) {
   }
   form.onsubmit = async event => {
     event.preventDefault();
-    if (pending || start.disabled) return;
+    await beginMatch(false);
+  };
+  async function beginMatch(libraryOnly) {
+    if (pending || (libraryOnly ? reuse.disabled : start.disabled)) return;
     pending = true;
     form.inert = true;
     start.disabled = true;
-    notify('正在准备生成…');
+    notify(libraryOnly?'正在读取本主题图库…':'正在准备生成…');
     try {
       const themes = rows.filter(r => r.check.checked).map(r => r.theme.id);
       const logo = selectedLogo ? {key:selectedLogo.key,sha256:selectedLogo.logo.sha256} : undefined;
-      const logoModes = (logo || reference) && Object.fromEntries(rows.filter(r=>r.check.checked).map(r=>[r.theme.id,r.mode.value]));
-      job = await call('Start', {item:selectedItem, name:title.value, description:description.value, reference, logo, logoModes, themes});
+      const logoModes = (logo || reference) && Object.fromEntries(rows.filter(r=>r.check.checked&&modes.has(r.theme.id)).map(r=>[r.theme.id,r.mode.value]));
+      job = await call('Start', {item:selectedItem, name:title.value, description:description.value, themes, libraryOnly,
+        ...(libraryOnly?{}:{reference,logo,logoModes})});
       persist();
-      showTasks(true);
+      showTasks(!libraryOnly);
+      if(libraryOnly && job.plan.length===1&&!job.plan[0].matched)job.plan[0].row.querySelector('.theme-pick-btn').click();
     } catch (error) { notify(error.message, true); }
     finally { pending = form.inert = false; refreshSelection(); }
-  };
+  }
 
   async function open(prefill = {}) {
-    if (job || pending) return;
+    if (job || pending) {
+      if(job){
+        for(const task of job.plan)paintTask(task);
+        selectionStatus();
+        catalog.themes=(await call('List')).themes;
+      }
+      if(prefill.gaps||prefill.item)notify('已有匹配任务，请先完成当前任务或返回修改。');
+      return;
+    }
+    if((prefill.gaps||prefill.item||prefill.name) &&
+       (reference||manualLogo||description.value && description.value!==suggestedText) &&
+       !confirm('切换补图目标会清除当前未保存的说明和参考图。继续切换吗？'))return;
     const id = ++refreshId;
     const cached = readCache();
     root.replaceChildren(el('div', '正在读取主题…', 'blank'));
@@ -844,7 +1017,8 @@ function createMatchPage(scope) {
       if (id !== refreshId) return;
       catalog = loading;
       notify();
-      setup(prefill);
+      setup(catalog.job?{item:catalog.job.item,themes:catalog.job.plan.map(t=>t.theme),description:catalog.job.description}:prefill);
+      if(prefill.gaps && !catalog.job && root.isConnected)showSuggestions();
       if (prefill.next && !catalog.job) {
         if (nextSuggestion) useSuggestion(nextSuggestion);
         else notify('清单中的图标都已补齐。');
@@ -855,7 +1029,10 @@ function createMatchPage(scope) {
           const found = Array.isArray(cached.choices) && cached.choices.find(c => c.theme === task.theme && c.file === task.file);
           if (found) {
             task.skip = found.skip;
-            if (task.file && [0,1,2].includes(found.index)) task.index = found.index;
+            delete task.library;
+            task.automatic=!!found.automatic;
+            if (found.library) task.library=found.library;
+            else if (task.file && [0,1,2].includes(found.index)) task.index = found.index;
             if (job.hasReference && task.mode && typeof found.nextMode==='string' && Object.hasOwn(strategies,found.nextMode)) {
               task.nextMode = found.nextMode;
             }

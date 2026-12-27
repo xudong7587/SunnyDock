@@ -13,12 +13,13 @@ using System.Windows.Threading;
 public class QuickPanel {
  readonly Dock owner;
  Window panel;
+ internal bool IsOpen {get{return panel!=null;}}
  FrameworkElement anchor;
- readonly DispatcherTimer delay=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(235)};
+ readonly DispatcherTimer delay=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(360)};
  readonly DispatcherTimer hide=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(365)};
  public QuickPanel(Dock owner){
     this.owner=owner;
-    delay.Tick+=delegate{delay.Stop();if(anchor!=null&&anchor.IsMouseOver)Show();};
+    delay.Tick+=delegate{delay.Stop();if(anchor!=null&&anchor.IsMouseOver)Show(false);};
     hide.Tick+=delegate{
        if(panel!=null&&panel.IsMouseCaptureWithin)return;
        hide.Stop();if(panel!=null&&!panel.IsMouseOver&&(anchor==null||!anchor.IsMouseOver))Dismiss();
@@ -28,12 +29,12 @@ public class QuickPanel {
  }
  public void Hover(FrameworkElement target){anchor=target;hide.Stop();if(panel==null)delay.Start();}
  public void Leave(){delay.Stop();if(panel!=null)hide.Start();}
- public void Toggle(FrameworkElement target){delay.Stop();if(panel!=null)Dismiss();else{anchor=target;Show();}}
+ public void Toggle(FrameworkElement target){delay.Stop();if(panel!=null)Dismiss();else{anchor=target;Show(true);}}
  public void Dismiss(){
     delay.Stop();hide.Stop();var old=panel;panel=null;anchor=null;
     if(old!=null&&old.IsVisible)old.Close();
  }
- void Show(){
+ void Show(bool clicked){
     if(panel!=null||anchor==null||!anchor.IsVisible)return;
     try{
        var p=anchor.PointToScreen(new Point(anchor.ActualWidth/2,0));
@@ -46,7 +47,7 @@ public class QuickPanel {
           Content=plate,Owner=owner,Topmost=true,ShowInTaskbar=false,ShowActivated=false,
           Background=Brushes.Transparent,WindowStyle=WindowStyle.None,AllowsTransparency=true,ResizeMode=ResizeMode.NoResize};
        win.SourceInitialized+=delegate{Shell.InitWindow(win,false);};
-       win.MouseEnter+=delegate{hide.Stop();};win.MouseLeave+=delegate{Leave();};
+       win.MouseLeave+=delegate{Leave();};
        win.MouseRightButtonUp+=delegate{Dismiss();Shell.Keys(65);};
        win.Closed+=delegate{if(win==panel)panel=null;};
        var header=new DockPanel{Height=32,Margin=new Thickness(3,0,2,4)};
@@ -54,17 +55,33 @@ public class QuickPanel {
        more.ToolTip="Windows 设置";more.Height=more.Width=28;DockPanel.SetDock(more,System.Windows.Controls.Dock.Right);
        header.Children.Add(more);header.Children.Add(Skin.Label("控制中心",15,"#202124",true));stack.Children.Add(header);
        var radios=new UniformGrid{Columns=2,Rows=1,Margin=new Thickness(-4,0,-4,4)};
-       radios.Children.Add(RadioTile(true));radios.Children.Add(RadioTile(false));stack.Children.Add(radios);
-       stack.Children.Add(new Level(true,rect));stack.Children.Add(new Level(false,rect));
+       Action wifi,bluetooth;
+       radios.Children.Add(RadioTile(true,out wifi));radios.Children.Add(RadioTile(false,out bluetooth));stack.Children.Add(radios);
+       var volume=new Level(true,rect);var brightness=new Level(false,rect);
+       stack.Children.Add(volume);stack.Children.Add(brightness);
        var actions=new UniformGrid{Columns=3,Rows=1,Margin=new Thickness(-3,9,-3,0)};
        actions.Children.Add(Shortcut("\uEC46","夜间模式",delegate{OpenSettings("ms-settings:nightlight");}));
        actions.Children.Add(Shortcut("\uE995","投屏",delegate{Dismiss();Shell.Keys(75);}));
        actions.Children.Add(Shortcut("\uE712","更多",delegate{Dismiss();Shell.Keys(65);}));
        stack.Children.Add(actions);
 
+       // Don't probe DDC/CI, WMI, Core Audio or radios while the pointer is
+       // passing across Dock icons. A click or entering the panel is immediate.
+       var dwell=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(550)};
+       bool started=false;
+       Action read=delegate{
+          dwell.Stop();
+          if(started||win!=panel||!win.IsVisible)return;
+          started=true;volume.Read();brightness.Read();wifi();bluetooth();
+       };
+       dwell.Tick+=delegate{if(win.IsMouseOver||(anchor!=null&&anchor.IsMouseOver))read();};
+       win.MouseEnter+=delegate{hide.Stop();read();};
+       win.Closed+=delegate{dwell.Stop();};
        win.Show();
+       if(clicked)read();else if(!started&&win==panel)dwell.Start();
        if(SystemParameters.ClientAreaAnimation)win.BeginAnimation(Window.OpacityProperty,
-          new System.Windows.Media.Animation.DoubleAnimation(0,1,TimeSpan.FromMilliseconds(120)));
+          new System.Windows.Media.Animation.DoubleAnimation(0,1,TimeSpan.FromMilliseconds(120)){
+             FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
     }catch(Exception e){Shell.Log("Quick: "+e.Message);Dismiss();}
  }
  void OpenSettings(string url){
@@ -79,7 +96,7 @@ public class QuickPanel {
     button.BorderBrush=Brushes.White;button.BorderThickness=new Thickness(.7);
     return button;
  }
- FrameworkElement RadioTile(bool wifi){
+ FrameworkElement RadioTile(bool wifi,out Action start){
     string name=wifi?"Wi-Fi":"蓝牙",url=wifi?"ms-settings:network-wifi":"ms-settings:bluetooth";
     var sheet=new GlassPlate(17,false){Margin=new Thickness(4,0,4,0),Height=65,Background=Skin.Brush("#ADFFFFFF")};
     var split=new DockPanel{Margin=new Thickness(7,6,4,6)};sheet.Child=split;
@@ -117,7 +134,7 @@ public class QuickPanel {
        busy=true;
        try{display(await DockRadio.Read(wifi));}catch{display(-1);}finally{busy=false;}
     };
-    timer.Tick+=delegate{read();};sheet.Loaded+=delegate{read();timer.Start();};
+    timer.Tick+=delegate{read();};start=delegate{timer.Start();read();};
     sheet.Unloaded+=delegate{timer.Stop();};return sheet;
  }
  class Level:StackPanel {
@@ -128,7 +145,7 @@ public class QuickPanel {
        Background=new LinearGradientBrush(Color.FromRgb(255,255,255),Color.FromRgb(248,248,249),85)};
     readonly Grid track=new Grid{Height=26,Background=Brushes.Transparent};
     readonly object gate=new object();
-    int current=-1,pending=-1;
+    int current=-1,pending=-1,initial=-1,steps;
     string wmi;
     bool busy;
     public Level(bool audio,System.Drawing.Rectangle display){
@@ -146,22 +163,37 @@ public class QuickPanel {
        track.Children.Add(symbol);Children.Add(track);
        track.Cursor=Cursors.Hand;
        track.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){
-           if(current<0){if(value.Text!="…")Shell.Keys(65);return;}
+           if(current<0&&value.Text!="…"){Shell.Keys(65);return;}
            track.CaptureMouse();Change(e.GetPosition(track).X);
        };
        track.MouseMove+=delegate(object sender,MouseEventArgs e){if(track.IsMouseCaptured&&e.LeftButton==MouseButtonState.Pressed)Change(e.GetPosition(track).X);};
        track.MouseLeftButtonUp+=delegate{track.ReleaseMouseCapture();};
-       track.MouseWheel+=delegate(object sender,MouseWheelEventArgs e){if(current>=0)Set(current+Math.Sign(e.Delta)*2);};
+       track.MouseWheel+=delegate(object sender,MouseWheelEventArgs e){
+           int delta=Math.Sign(e.Delta)*2;
+           if(current>=0)Set(current+delta);
+           else if(value.Text=="…")steps+=delta;
+       };
        track.SizeChanged+=delegate{if(current>=0)Display(current);};
+    }
+    public void Read(){
        ThreadPool.QueueUserWorkItem(delegate{
-          int v=Access(-1);Dispatcher.BeginInvoke(new Action(delegate{Display(v);}));
+          int v=Access(-1);Dispatcher.BeginInvoke(new Action(delegate{
+              if(!IsVisible)return;
+              Display(v);
+              // Accept the first gesture even if the monitor is still responding.
+              if(v>=0&&(initial>=0||steps!=0))Set((initial>=0?initial:v)+steps);
+          }));
        });
     }
     void Display(int v){
         current=v;value.Text=v<0?"打开快速设置":v+"%";
         fill.Width=Math.Max(0,track.ActualWidth*v/100);
     }
-    void Change(double x){Set((int)Math.Round(100*x/Math.Max(1,track.ActualWidth)));}
+    void Change(double x){
+        int v=(int)Math.Round(100*x/Math.Max(1,track.ActualWidth));
+        if(current>=0)Set(v);
+        else if(value.Text=="…"){initial=Math.Max(0,Math.Min(100,v));steps=0;}
+    }
     void Set(int v){
         v=Math.Max(0,Math.Min(100,v));if(v==current)return;Display(v);
         lock(gate){pending=v;if(busy)return;busy=true;}

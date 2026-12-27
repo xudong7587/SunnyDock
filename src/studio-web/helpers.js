@@ -35,10 +35,3 @@ function render(){
    $(id)?.setAttribute('aria-pressed',String(active));
  }
 }
-async function galleryGrid(target,pick){
- const files=JSON.parse(await api('/'+scope+'/files')),box=el('div',undefined,'gallery-grid');target.replaceChildren(box);if(!files.drafts.length&&!files.library.length)target.textContent='图库中还没有图标。';
- for(const f of [...files.drafts,...files.library]){
-  const draft=f.url.includes('-draft/'),urls=draft?(await sheetChoices(f.url)).map(c=>c.toDataURL('image/png')):[f.url];
-  for(const src of urls){const b=button('',async()=>{if(draft)return pick(src);const image=new Image();image.src=src;await image.decode();const c=el('canvas');c.width=image.width;c.height=image.height;c.getContext('2d').drawImage(image,0,0);await pick(c.toDataURL())});const img=el('img');img.loading='lazy';img.width=64;img.height=64;img.src=src;b.setAttribute('aria-label','选择 '+f.name);b.append(img);box.append(b)}
- }
-}

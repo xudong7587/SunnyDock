@@ -2,12 +2,10 @@ using System;
 using System.IO;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
-using System.Text;
 using System.Reflection;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Threading;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -20,16 +18,30 @@ public static class StartCatalog {
     static readonly object Gate=new object();
     static List<DockApp> current=new List<DockApp>();
     static bool busy,ready;
+    // The two STA workers enumerate AppsFolder concurrently at startup. Reuse
+    // already decoded icons without holding a lock across a shell extension.
+    static Dictionary<string,WeakReference> collecting;
+    [ThreadStatic] static byte[] pixelBuffer;
     static DateTime next;
     public static bool Ready {get{lock(Gate)return ready;}}
-    public static List<DockApp> Snapshot(){
+    internal static bool IsGameProcess(string key,string path){
+        if(!Exe(path))return false;
+        lock(Gate)foreach(var app in current){
+            var game=app as Entry;
+            if(game!=null&&game.Key==key&&game.GameDirectory!=null)
+                return path.StartsWith(game.GameDirectory,StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+    public static List<DockApp> Snapshot(bool allowRefresh=true){
         lock(Gate){
-            if(!busy&&DateTime.UtcNow>=next){
+            if(!busy&&(!ready||allowRefresh||current.Count==0)&&DateTime.UtcNow>=next){
                 busy=true;
+                collecting=new Dictionary<string,WeakReference>(StringComparer.OrdinalIgnoreCase);
                 try{
                     var worker=new Thread(Build){IsBackground=true,Name="SunnyDock.StartCatalog",Priority=ThreadPriority.BelowNormal};
                     worker.SetApartmentState(ApartmentState.STA);worker.Start();
-                }catch{busy=false;next=DateTime.UtcNow.AddMinutes(1);}
+                }catch{busy=false;collecting=null;next=DateTime.UtcNow.AddMinutes(1);}
             }
             return new List<DockApp>(current);
         }
@@ -55,11 +67,16 @@ public static class StartCatalog {
     static BitmapSource Pixels(BitmapSource src){
         int w=src.PixelWidth,h=src.PixelHeight;
         if(w<1||h<1||w>512||h>512)return null;
+        if(Math.Max(w,h)>IconStore.CatalogEdge){
+            double ratio=(double)IconStore.CatalogEdge/Math.Max(w,h);
+            src=new TransformedBitmap(src,new ScaleTransform(ratio,ratio));
+            w=src.PixelWidth;h=src.PixelHeight;
+        }
         var rgba=new FormatConvertedBitmap(src,PixelFormats.Pbgra32,null,0);
-        var buffer=new byte[w*h*4];
+        var buffer=pixelBuffer??(pixelBuffer=new byte[4*IconStore.CatalogEdge*IconStore.CatalogEdge]);
         rgba.CopyPixels(buffer,w*4,0);
         bool visible=false;
-        for(int i=3;i<buffer.Length;i+=4)if(buffer[i]>8){visible=true;break;}
+        for(int i=3;i<w*h*4;i+=4)if(buffer[i]>8){visible=true;break;}
         if(!visible)return null;
         var copy=BitmapSource.Create(w,h,96,96,PixelFormats.Pbgra32,null,buffer,w*4);
         copy.Freeze();return copy;
@@ -73,14 +90,29 @@ public static class StartCatalog {
         try{return Pixels(Imaging.CreateBitmapSourceFromHIcon(info.icon,System.Windows.Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions()));}
         finally{DestroyIcon(info.icon);}
     }
-    static BitmapSource Icon(string path){
+    internal static BitmapSource Icon(string path){
         if(String.IsNullOrEmpty(path))return null;
+        Dictionary<string,WeakReference> batch;
+        lock(Gate){
+            batch=collecting;
+            WeakReference item;
+            if(batch!=null&&batch.TryGetValue(path,out item)){
+                var cached=item.Target as BitmapSource;
+                if(cached!=null)return cached;
+            }
+        }
         IntPtr bitmap=IntPtr.Zero;Factory factory=null;
         try{
             var guid=typeof(Factory).GUID;
+            // ICONONLY | BIGGERSIZEOK. Preserve the largest native resource
+            // and downsample it once in WIC instead of asking GDI to stretch.
             if(SHCreateItemFromParsingName(path,IntPtr.Zero,ref guid,out factory)==0&&
-               factory.GetImage(new Size{w=128,h=128},4,out bitmap)==0&&bitmap!=IntPtr.Zero){
-                return Pixels(Imaging.CreateBitmapSourceFromHBitmap(bitmap,IntPtr.Zero,System.Windows.Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions()));
+               factory.GetImage(new Size{w=IconStore.CatalogEdge,h=IconStore.CatalogEdge},5,out bitmap)==0&&bitmap!=IntPtr.Zero){
+                var result=Pixels(Imaging.CreateBitmapSourceFromHBitmap(bitmap,IntPtr.Zero,System.Windows.Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions()));
+                if(result!=null&&batch!=null)lock(Gate){
+                    if(collecting==batch)batch[path]=new WeakReference(result);
+                }
+                return result;
             }
         }catch{}finally{if(bitmap!=IntPtr.Zero)DeleteObject(bitmap);Drop(factory);}
         return null;
@@ -92,10 +124,7 @@ public static class StartCatalog {
     static string Property(object obj,string key){
         return Convert.ToString(Get(obj,"ExtendedProperty",key)).Trim();
     }
-    static string Extra(string id){
-        using(var hash=SHA256.Create())
-            return "start:entry:"+BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(id.ToLowerInvariant()))).Replace("-","").ToLowerInvariant();
-    }
+    internal static string Extra(string id){return LocalStudio.ScriptIconKey(id);}
     internal sealed class Entry : DockApp {
         internal int Rank;
         internal List<string> OtherKeys=new List<string>();
@@ -110,6 +139,23 @@ public static class StartCatalog {
     }
     internal static bool Exe(string path){
         return path!=null&&path.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)&&Local(path);
+    }
+    // Use the AppsFolder identity for artwork. The parsing path retained by
+    // StartProgram.Id is still used for launching and saved favorites.
+    internal static string ProgramKey(string id,string target){
+        var game=steam.Match(id);
+        if(game.Success)return "game:steam:"+game.Groups[1].Value;
+        if(id.Equals("Microsoft.Windows.Explorer",StringComparison.OrdinalIgnoreCase))
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe").ToLowerInvariant();
+        if(Exe(target)){
+            string exe=Path.GetFileName(target).ToLowerInvariant();
+            if(id.StartsWith("Microsoft.AutoGenerated.",StringComparison.OrdinalIgnoreCase)&&
+               (exe=="powershell.exe"||exe=="cmd.exe"||exe=="wscript.exe"||exe=="rundll32.exe"))return Extra(id);
+            return target.ToLowerInvariant();
+        }
+        if(Exe(id))return id.ToLowerInvariant();
+        if(Local(id)||id.Contains("://")||id.Contains("@"))return Extra(id);
+        return (DockApps.Prefix+id).ToLowerInvariant();
     }
     static readonly Regex noise=new Regex(
         @"^(?:удалить|uninstall|unins\d*|uninst|remove|install(?:er)?|setup|stop codex model watch|restore windows taskbar)(?:\b|(?=[\u3400-\u9fff]))|^(?:卸载|关于\s|移除)|(?:帮助文档|安装程序|安装向导|安全模式)$|\b(?:release notes|readme|manuals?|documentation|module docs|frequently asked questions|web site|support center)\b",
@@ -141,8 +187,33 @@ public static class StartCatalog {
     static BitmapSource ReadIcon(string source){
         if(String.IsNullOrWhiteSpace(source))return null;
         if(source.EndsWith(".ico",StringComparison.OrdinalIgnoreCase)&&Local(source))
-            try{return IconStore.Decode(source);}catch{}
+            try{return IconStore.DecodeCatalog(source);}catch{}
         return Icon(source);
+    }
+    internal static int Resolution(ImageSource image){
+        var bitmap=image as BitmapSource;
+        return bitmap==null?(image==null?0:Int32.MaxValue):Math.Max(bitmap.PixelWidth,bitmap.PixelHeight);
+    }
+    internal static ImageSource Prefer(ImageSource current,ImageSource candidate){
+        if(current==null)return candidate;
+        if(candidate==null||candidate==current||!(current is BitmapSource))return current;
+        if(!(candidate is BitmapSource))return candidate;
+        bool a=CatalogArtwork.Identify(current)!=null,b=CatalogArtwork.Identify(candidate)!=null;
+        if(a!=b)return a?current:candidate;
+        return Resolution(current)>=Resolution(candidate)?current:candidate;
+    }
+    internal static BitmapSource Artwork(params string[] sources){
+        BitmapSource best=null;
+        for(int i=0;i<sources.Length;i++){
+            string path=sources[i];
+            if(String.IsNullOrWhiteSpace(path))continue;
+            int j=0;
+            while(j<i&&!String.Equals(path,sources[j],StringComparison.OrdinalIgnoreCase))j++;
+            if(j<i)continue;
+            best=(BitmapSource)Prefer(best,ReadIcon(path));
+            if(Resolution(best)>=IconStore.CatalogEdge&&CatalogArtwork.Identify(best)!=null)break;
+        }
+        return best;
     }
     static Entry Add(Dictionary<string,Entry> items,string key,string name,int rank,params string[] sources){
         if(String.IsNullOrWhiteSpace(key)||Unwanted(name,key))return null;
@@ -151,15 +222,10 @@ public static class StartCatalog {
         if(items.TryGetValue(key,out current)){
             Alias(current,null,name);
             current.Rank=Math.Min(current.Rank,rank);
+            if(Resolution(current.Icon)<144)current.Icon=Prefer(current.Icon,Artwork(sources));
             return current;
         }
-        BitmapSource icon=null;
-        foreach(string source in sources){
-            var image=ReadIcon(source);
-            if(image==null)continue;
-            if(CatalogArtwork.Identify(image)!=null){icon=image;break;}
-            if(icon==null)icon=image;
-        }
+        var icon=Artwork(sources);
         // Keep a named Start application even if Windows only has its generic
         // icon. The generic bitmap is not a valid basis for grouping anything.
         if(icon==null)icon=Generic(".exe");
@@ -206,17 +272,22 @@ public static class StartCatalog {
             if(full.Length>5&&full.IndexOf('\\',3)>0)entry.GameDirectory=full.ToLowerInvariant()+"\\";
         }
     }
-    static int VariantScore(string path,string stem){
+    static int VariantScore(string path,string stem,int nominal){
         string key=Path.GetFileNameWithoutExtension(path);
         if(!key.Equals(stem,StringComparison.OrdinalIgnoreCase)&&!key.StartsWith(stem+".",StringComparison.OrdinalIgnoreCase))return -1;
         string suffix=key.Substring(stem.Length).ToLowerInvariant();
         if(suffix.Contains("contrast-")||suffix.Contains("lightunplated"))return -1;
-        int rank=suffix.Contains("altform-unplated")?10000:0;
+        int rank=suffix.Contains("altform-unplated")?2000:0;
         var match=Regex.Match(suffix,@"targetsize-(\d+)");
-        int size;
-        if(match.Success&&Int32.TryParse(match.Groups[1].Value,out size))return rank+2000+Math.Min(size,512);
-        match=Regex.Match(suffix,@"scale-(\d+)");
-        return match.Success&&Int32.TryParse(match.Groups[1].Value,out size)?Math.Min(size,500):100;
+        int size=nominal,value;
+        if(match.Success&&Int32.TryParse(match.Groups[1].Value,out value))size=value;
+        else{
+            match=Regex.Match(suffix,@"scale-(\d+)");
+            if(match.Success&&Int32.TryParse(match.Groups[1].Value,out value))size=nominal*Math.Min(value,500)/100;
+        }
+        // A tiny unplated asset must not beat a full-resolution application
+        // logo. Within the same resolution class prefer unplated artwork.
+        return (size>=144?8000:size>=96?4000:0)+rank+Math.Min(size,512);
     }
     static string PackageFile(string root,string path){
         if(String.IsNullOrWhiteSpace(path)||Path.IsPathRooted(path))return null;
@@ -243,6 +314,7 @@ public static class StartCatalog {
                 if(Exe(exe)&&File.Exists(exe))executable=exe;
                 var visual=app.SelectSingleNode("*[local-name()='VisualElements']") as System.Xml.XmlElement;
                 if(visual==null)continue;
+                BitmapSource logo=null;
                 foreach(string attribute in new[]{"Square44x44Logo","Square150x150Logo","SmallLogo","Logo"}){
                     string path=PackageFile(root,visual.GetAttribute(attribute));
                     if(path==null)continue;
@@ -252,11 +324,15 @@ public static class StartCatalog {
                     if(stem.IndexOfAny(Path.GetInvalidFileNameChars())>=0)continue;
                     int value=-1;
                     foreach(string image in Directory.GetFiles(folder,stem+"*.png")){
-                        int score=VariantScore(image,stem);
+                        int score=VariantScore(image,stem,attribute=="Square44x44Logo"?44:attribute=="SmallLogo"?30:150);
                         if(score>value){best=image;value=score;}
                     }
-                    if(best!=null)try{return IconStore.Decode(best);}catch{}
+                    if(best!=null)try{
+                        logo=(BitmapSource)Prefer(logo,IconStore.DecodeCatalog(best));
+                        if(Resolution(logo)>=144&&CatalogArtwork.Identify(logo)!=null)return logo;
+                    }catch{}
                 }
+                return logo;
             }
         }catch{}
         return null;
@@ -274,23 +350,23 @@ public static class StartCatalog {
                     app=Get(apps,"Item",i);
                     string target=Property(app,"System.Link.TargetParsingPath");
                     string id=Property(app,"System.AppUserModel.ID");
-                    if(id.Length==0)id=Convert.ToString(Get(app,"Path"));
+                    string launch=Convert.ToString(Get(app,"Path"));
+                    if(id.Length==0)id=launch;
                     if(id.Length==0)continue;
                     string name=Label(Convert.ToString(Get(app,"Name")),null);
                     if(steam.IsMatch(id)){Game(items,id,name);continue;}
                     if(Unwanted(name,id)||nonApplication.IsMatch(target))continue;
                     string uri=DockApps.Prefix+id;
+                    string key=ProgramKey(id,target);
                     Entry entry;
                     if(Exe(target)){
                         if(noise.IsMatch(Path.GetFileNameWithoutExtension(target)))continue;
                         string exe=Path.GetFileName(target).ToLowerInvariant();
                         if(exe=="msiexec.exe")continue;
-                        bool sharedHost=exe=="powershell.exe"||exe=="cmd.exe"||exe=="wscript.exe"||exe=="rundll32.exe";
-                        string key=sharedHost&&id.StartsWith("Microsoft.AutoGenerated.",StringComparison.OrdinalIgnoreCase)?Extra(id):target;
-                        entry=Add(items,key,name,2,Local(id)?target:uri,target);
+                        bool direct=key.Equals(target,StringComparison.OrdinalIgnoreCase);
+                        entry=Add(items,key,name,2,Local(id)?target:uri,direct?target:null);
                         if(entry!=null){
-                            Alias(entry,uri,null);
-                            if(key==target)Alias(entry,Extra(id),null);
+                            if(direct)Alias(entry,Extra(id),null);
                             if(exe=="qqsclauncher.exe"&&name.Equals("TIM",StringComparison.OrdinalIgnoreCase)){
                                 string main=Path.Combine(Path.GetDirectoryName(target),"TIM.exe");
                                 if(File.Exists(main))Alias(entry,main,null);
@@ -301,22 +377,26 @@ public static class StartCatalog {
                     {
                         string executable;
                         var logo=PackageLogo(Property(app,"System.AppUserModel.PackageInstallPath"),id,out executable);
-                        entry=Add(items,uri,name,2,uri,executable);
+                        entry=Add(items,key,name,2,uri,executable);
                         if(entry!=null){
-                            if(logo!=null&&CatalogArtwork.Identify(logo)!=null)entry.Icon=logo;
+                            if(logo!=null&&CatalogArtwork.Identify(logo)!=null)entry.Icon=Prefer(logo,entry.Icon);
                             Alias(entry,executable,null);
                         }
                     }
                     else if((Local(target)&&target.EndsWith(".msc",StringComparison.OrdinalIgnoreCase))||
                         target.StartsWith("::{",StringComparison.Ordinal)||target.StartsWith("shell:::",StringComparison.OrdinalIgnoreCase)){
-                        var tag=Local(id)?Extra(id):uri;
-                        if(id=="Microsoft.Windows.Explorer"){
-                            string exe=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe");
-                            entry=Add(items,exe,name,1,uri,exe);
-                            if(entry!=null)Alias(entry,uri,null);
-                        }else Add(items,tag,name,4,uri,target);
-                    }else if(!id.Contains("://")&&!Local(id)&&!id.Contains("@")&&String.IsNullOrEmpty(target))
-                        Add(items,uri,name,3,uri);
+                        bool explorer=id.Equals("Microsoft.Windows.Explorer",StringComparison.OrdinalIgnoreCase);
+                        entry=Add(items,key,name,explorer?1:4,uri,explorer?key:target);
+                    }else{
+                        // Shell verbs, app aliases and local management tools
+                        // can have no conventional .exe in TargetParsingPath.
+                        entry=Add(items,key,name,3,uri,Exe(id)?id:null);
+                    }
+                    if(entry!=null){
+                        if(!id.Contains("://")&&!id.Contains("@"))Alias(entry,uri,null);
+                        if(launch.Length!=0&&!launch.Contains("://")&&!launch.Contains("@"))
+                            Alias(entry,DockApps.Prefix+launch,null);
+                    }
                 }catch{}finally{Drop(app);}
             }
         }finally{Drop(apps);Drop(folder);Drop(shell);}
@@ -352,8 +432,11 @@ public static class StartCatalog {
                         var exe=Path.GetFileNameWithoutExtension(target);
                         if(noise.IsMatch(exe)||helper.IsMatch(exe+".exe")||exe.Equals("powershell",StringComparison.OrdinalIgnoreCase))continue;
                         Entry entry;
-                        if(!items.TryGetValue(target,out entry))entry=Add(items,target,name,rank,target,file);
-                        else entry.Rank=Math.Min(entry.Rank,rank);
+                        if(!items.TryGetValue(target,out entry)||Resolution(entry.Icon)<144){
+                            string ico=link==null?null:CleanFile(Convert.ToString(Get(link,"IconLocation")));
+                            if(!Local(ico)||!ico.EndsWith(".ico",StringComparison.OrdinalIgnoreCase))ico=null;
+                            entry=Add(items,target,name,rank,ico,target,file);
+                        }else entry.Rank=Math.Min(entry.Rank,rank);
                         if(entry!=null)Alias(entry,null,name);
                     }catch{}finally{Drop(link);}
                 }
@@ -413,7 +496,7 @@ public static class StartCatalog {
             });
             lock(Gate){
                 if(result.Count>0||!ready){current=result;generation++;}
-                ready=true;busy=false;
+                ready=true;busy=false;collecting=null;
                 next=DateTime.UtcNow.AddMinutes(result.Count>0?5:1);
             }
         }

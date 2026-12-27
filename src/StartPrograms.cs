@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -23,6 +24,28 @@ internal sealed class StartProgram {
     public DateTime Added;
     internal string Shortcut;
     internal ImageSource Original;
+    internal string MenuKey {get{return (DockApps.Prefix+Id).ToLowerInvariant();}}
+    internal string EntryKey;
+    internal string DesignKey {get{return EntryKey??Key;}}
+    internal bool MatchesProcess(string key){
+        if(String.Equals(Key,key,StringComparison.OrdinalIgnoreCase))return true;
+        if(key.StartsWith(DockApps.Prefix,StringComparison.OrdinalIgnoreCase))
+            return String.Equals(Id,key.Substring(DockApps.Prefix.Length),StringComparison.OrdinalIgnoreCase);
+        return Key.StartsWith("game:steam:",StringComparison.Ordinal)&&StartCatalog.IsGameProcess(Key,key);
+    }
+    internal ImageSource Artwork {
+        get{
+            if(String.Equals(Key,Shell.Exe,StringComparison.OrdinalIgnoreCase))return Settings.Logo;
+            var catalog=StartPrograms.CatalogIcon(MenuKey,Key);
+            // Release a temporary first-scan fallback if the completed
+            // catalogue now owns an equivalent or better original.
+            if(catalog!=null&&StartCatalog.Prefer(catalog,Original)==catalog){
+                Original=null;
+                return catalog;
+            }
+            return Original;
+        }
+    }
 
     public void Launch(){
         if(String.Equals(Key,Shell.Exe,StringComparison.OrdinalIgnoreCase)&&
@@ -39,22 +62,48 @@ internal sealed class StartProgram {
         MessageBox.Show("无法启动 "+Name+"，请确认应用仍已安装。","SunnyDock",MessageBoxButton.OK,MessageBoxImage.Information);
     }
     public FrameworkElement Icon(double size){
-        string uri=(DockApps.Prefix+Id).ToLowerInvariant();
+        string uri=MenuKey;
         var theme=IconStore.Get(uri);
         string art=uri;
+        if(theme==null&&EntryKey!=null){theme=IconStore.Get(EntryKey);art=EntryKey;}
         if(theme==null){theme=IconStore.Get(Key);art=Key;}
         if(theme!=null)return AppArtwork.Create(art,theme,size,false,true);
-        ImageSource src=StartPrograms.CatalogIcon(uri,Key)??Original;
-        if(String.Equals(Key,Shell.Exe,StringComparison.OrdinalIgnoreCase))src=Settings.Logo;
+        ImageSource src=Artwork;
         if(src==null)return new TextBlock{Text=Name.Substring(0,1),Width=size,Height=size,
             FontSize=size*.68,TextAlignment=TextAlignment.Center,Foreground=Brushes.DimGray};
-        var image=new Image{Source=src,Width=size,Height=size,Stretch=Stretch.Uniform};
-        RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.HighQuality);
-        return image;
+        return AppArtwork.Create(Key,src,size,Looks.data.frames,
+            String.Equals(Key,Shell.Exe,StringComparison.OrdinalIgnoreCase));
     }
 }
 
 internal static class StartPrograms {
+    static readonly List<FileSystemWatcher> folders=new List<FileSystemWatcher>();
+    static int generation;
+    // A directory notification only marks the catalogue dirty. Shell COM
+    // enumeration stays on its worker and never runs in a watcher callback.
+    internal static void Watch(){
+        if(Shell.StudioTesting||folders.Count!=0)return;
+        foreach(var location in new[]{Environment.SpecialFolder.Programs,Environment.SpecialFolder.CommonPrograms}){
+            FileSystemWatcher w=null;
+            try{
+                string path=Environment.GetFolderPath(location);
+                if(!Directory.Exists(path))continue;
+                w=new FileSystemWatcher(path){IncludeSubdirectories=true,
+                    NotifyFilter=NotifyFilters.FileName|NotifyFilters.DirectoryName|NotifyFilters.LastWrite};
+                FileSystemEventHandler change=delegate{System.Threading.Interlocked.Increment(ref generation);};
+                w.Created+=change;w.Deleted+=change;w.Changed+=change;
+                w.Renamed+=delegate{System.Threading.Interlocked.Increment(ref generation);};
+                w.Error+=delegate{System.Threading.Interlocked.Increment(ref generation);};
+                w.EnableRaisingEvents=true;
+                folders.Add(w);
+            }catch{if(w!=null)w.Dispose();}
+        }
+    }
+    internal static int Generation {get{return System.Threading.Volatile.Read(ref generation);}}
+    internal static void Stop(){
+        foreach(var w in folders)w.Dispose();
+        folders.Clear();
+    }
     static readonly StringComparer IgnoreCase=StringComparer.OrdinalIgnoreCase;
     static object Get(object obj,string field,params object[] args){
         if(obj==null)return null;
@@ -99,7 +148,7 @@ internal static class StartPrograms {
         int next=StartCatalog.Version;
         if(version!=next){images=Index();version=next;}
         ImageSource src;
-        return images.TryGetValue(uri,out src)||images.TryGetValue(key,out src)?src:null;
+        return images.TryGetValue(key,out src)||images.TryGetValue(uri,out src)?src:null;
     }
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
     struct FileInfoIcon {
@@ -152,16 +201,9 @@ internal static class StartPrograms {
                     string id=Convert.ToString(Get(item,"Path"));
                     string name=Convert.ToString(Get(item,"Name")).Trim();
                     if(String.IsNullOrEmpty(id)||name.Length==0||!ids.Add(id))continue;
-                    string target=Convert.ToString(Get(item,"ExtendedProperty","System.Link.TargetParsingPath"));
-                    string key=StartCatalog.Exe(target)?target:DockApps.Prefix+id;
-                    if(IgnoreCase.Equals(id,"Microsoft.Windows.Explorer"))
-                        key=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe");
-                    else if(id.StartsWith("Microsoft.AutoGenerated.",StringComparison.OrdinalIgnoreCase)&&key==target){
-                        string exe=Path.GetFileName(target).ToLowerInvariant();
-                        if(exe=="powershell.exe"||exe=="cmd.exe"||exe=="wscript.exe"||exe=="rundll32.exe")
-                            key=LocalStudio.ScriptIconKey(id);
-                    }
-                    var app=new StartProgram{Id=id,Name=name,Key=key.ToLowerInvariant()};
+                    string target=Convert.ToString(Get(item,"ExtendedProperty","System.Link.TargetParsingPath")).Trim();
+                    string identity=Convert.ToString(Get(item,"ExtendedProperty","System.AppUserModel.ID")).Trim();
+                    var app=new StartProgram{Id=id,Name=name,Key=StartCatalog.ProgramKey(identity.Length==0?id:identity,target)};
                     rows.Add(app);
                     FileInfo link;
                     if(links.TryGetValue(name,out link)){
@@ -179,10 +221,32 @@ internal static class StartPrograms {
         }
         var originals=Index();
         foreach(var app in rows){
-            if(originals.ContainsKey(app.Key)||originals.ContainsKey(DockApps.Prefix+app.Id))continue;
-            try{app.Original=FileIcon(app.Key)??FileIcon(app.Shortcut);}catch{}
+            ImageSource known;
+            if(!originals.TryGetValue(app.Key,out known))originals.TryGetValue(app.MenuKey,out known);
+            if(StartCatalog.Resolution(known)>=144&&CatalogArtwork.Identify(known)!=null)continue;
+            try{
+                // Ask for original artwork on this STA, never in Icon() on
+                // the dispatcher. The system large-icon size may be only 32px.
+                string uri=app.Id.StartsWith("shortcut:",StringComparison.Ordinal)?null:DockApps.Prefix+app.Id;
+                string exe=StartCatalog.Exe(app.Key)?app.Key:null;
+                string canonical=app.Key.StartsWith(DockApps.Prefix,StringComparison.OrdinalIgnoreCase)?app.Key:null;
+                ImageSource image=StartCatalog.Artwork(uri,canonical,exe,app.Shortcut);
+                if(image==null)image=FileIcon(app.Shortcut)??FileIcon(exe);
+                if(image!=null&&StartCatalog.Prefer(known,image)!=known)app.Original=image;
+            }catch{}
         }
+        SeparateShortcuts(rows);
         rows.Sort(delegate(StartProgram x,StartProgram y){return StringComparer.CurrentCultureIgnoreCase.Compare(x.Name,y.Name);});
         return rows;
+    }
+    internal static void SeparateShortcuts(List<StartProgram> rows){
+        // Two different commands can point to the same executable. The
+        // executable remains their fallback and their launch IDs never change.
+        foreach(var group in rows.GroupBy(p=>p.Key,IgnoreCase)){
+            if(!group.Select(p=>p.Name).Distinct(IgnoreCase).Skip(1).Any())continue;
+            foreach(var p in group)
+                if(!IgnoreCase.Equals(p.MenuKey,p.Key))
+                    p.EntryKey=LocalStudio.ScriptIconKey("shortcut/"+p.Id);
+        }
     }
 }

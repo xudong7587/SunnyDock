@@ -95,7 +95,8 @@ partial class SunnyStart {
             var tile=Skin.Hit(icon,action,"#00FFFFFF",HoverTint,7);
             tile.Margin=new Thickness(3);
             tile.ToolTip=text;
-            ToolTipService.SetInitialShowDelay(tile,400);
+            ToolTipService.SetInitialShowDelay(tile,600);
+            ToolTipService.SetBetweenShowDelay(tile,0);
             AutomationProperties.SetName(tile,text);
             stack.Children.Add(tile);
         };

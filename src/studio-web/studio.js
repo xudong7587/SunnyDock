@@ -69,15 +69,56 @@ function syncChildren(parent,nodes){
   if(node!==at)parent.insertBefore(node,at||null);
  });
 }
-function browseTheme(theme,onClose){
+function updateThemeGaps(button,theme){
+ const count=theme.missing;
+ button.textContent='未设计图标 '+count;
+ button.disabled=!count;
+ button.title=!count?'本机图标已全部设计':!theme.hasStyle?'打开补图页填写这套主题的提示词':'在「匹配新图标」中补充「'+theme.name+'」的图标';
+ button.setAttribute('aria-label',theme.name+' · '+button.textContent);
+}
+function openThemeLibrary({themeId,title,selected,extra=[],onPick}){
+ const source=themeId==null?null:dockTheme(themeId);
+ const query=iconTerm(title);
+ const entries=[...themeAssets(source,extra).values()].map(entry=>{
+  const terms=[entry.name,...entry.aliases].map(iconTerm).filter(Boolean);
+  // Put a related desktop application next to its tray entry when possible.
+  const related=query&&terms.some(t=>t===query||Math.min(t.length,query.length)>=3&&(t.includes(query)||query.includes(t)));
+  return {...entry,terms,src:dockUrl(entry.asset),summary:entry.saved?'已存入主题':'候选图',
+    rank:entry.asset===selected?0:related?1:entry.saved?2:3};
+ }).sort((a,b)=>a.rank-b.rank||a.name.localeCompare(b.name,'zh-CN',{numeric:true}));
+ const name=(source?'「'+source.name+'」':'当前主题')+' · 为「'+title+'」选图';
+ browseTheme({name,entries},()=>{},{selected,onPick});
+}
+function browseTheme(theme,onClose,picker=null){
  const content=dialog(theme.name),icons=el('ul',undefined,'theme-icons sunny-scroll-area');
  const tools=el('div',undefined,'theme-browse-tools'),field=el('label',undefined,'search-field'),search=el('input');
  const views=el('div',undefined,'theme-browse-views'),counter=el('output'),empty=el('div',undefined,'blank');
- const add=button('匹配新图标',()=>{$('sheet').close();matchIcon({theme:theme.id,name:search.value.trim()})},'inline-link');
- $('closeSheet').before(add);
- $('sheet').addEventListener('close',()=>{add.remove();onClose()},{once:true});
+ const gaps=button('',()=>{$('sheet').close();matchIcon({theme:theme.id,gaps:true})},'inline-link theme-undesigned');
+ let observer;
+ if(!picker)$('closeSheet').before(gaps);
+ else{
+  icons.classList.add('theme-picker');
+  // A full set can have hundreds of high-resolution PNGs. Decode only the
+  // visible rows and a single buffer row as the user scrolls.
+  observer=new IntersectionObserver(changes=>{
+   for(const {target,isIntersecting} of changes)if(isIntersecting){
+    target.src=target.dataset.src;observer.unobserve(target);
+   }
+  },{root:icons,rootMargin:'120px 0px'});
+ }
+ $('sheet').addEventListener('close',()=>{
+  gaps.remove();observer?.disconnect();
+  if(picker&&icons.isConnected)content.replaceChildren();
+  onClose();
+ },{once:true});
  search.type='search';search.maxLength=160;search.placeholder='搜索名称或功能';search.setAttribute('aria-label',search.placeholder);
  field.append($('themeLookup').querySelector('svg').cloneNode(true),search,counter);
+ const source=el('select',undefined,'theme-library-source');
+ if(picker){
+  source.setAttribute('aria-label','图片来源');
+  for(const [value,label] of [['all','本主题全部'],['saved','已存入主题'],['draft','候选图']])source.add(new Option(label,value));
+  source.onchange=()=>filter();
+ }
  views.setAttribute('role','group');views.setAttribute('aria-label','图标视图');
  const modes=[
   ['large','大图标','M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],
@@ -88,7 +129,7 @@ function browseTheme(theme,onClose){
  try{
   const saved=localStorage.getItem('studio-icon-view');
   if(modes.some(([id])=>id===saved))mode=saved;
-  names=localStorage.getItem('studio-icon-names')==='true';
+  names=!!picker||localStorage.getItem('studio-icon-names')==='true';
  }catch{}
  const toggle=button('名称',()=>{names=!names;layout()},'theme-name-toggle');
  toggle.setAttribute('aria-label','显示图标名称');
@@ -103,7 +144,7 @@ function browseTheme(theme,onClose){
   for(const b of views.children)b.setAttribute('aria-pressed',String(b.dataset.mode===mode));
   toggle.disabled=mode==='list';toggle.setAttribute('aria-pressed',String(names||toggle.disabled));
   if(anchor)icons.scrollTop=anchor.offsetTop;
-  try{localStorage.setItem('studio-icon-view',mode);localStorage.setItem('studio-icon-names',String(names))}catch{}
+  if(!picker)try{localStorage.setItem('studio-icon-view',mode);localStorage.setItem('studio-icon-names',String(names))}catch{}
  }
  // Reuse the actual images during filtering. Studio serves private artwork
  // with no-store, so rebuilding the nodes would fetch it again per keystroke.
@@ -113,13 +154,23 @@ function browseTheme(theme,onClose){
   let li=tiles.get(entry);
   if(!li){
    li=el('li');
-   const open=button('',()=>inspectIcon(shown,shown.indexOf(entry)),'icon-zoom');
-   open.append(iconThumbnail(entry),el('span'),el('small'));li.append(open);
+   const open=button('',()=>{
+    if(!picker)return inspectIcon(shown,shown.indexOf(entry));
+    picker.onPick(entry);$('sheet').close();
+   },'icon-zoom');
+   let image;
+   if(picker){
+    open.setAttribute('aria-pressed',String(entry.asset===picker.selected));
+    image=el('img');image.alt='';image.decoding='async';image.dataset.src=entry.src;
+    image.onerror=()=>{open.disabled=true;open.title='图片不可用'};
+    observer.observe(image);
+   }else image=iconThumbnail(entry);
+   open.append(image,el('span'),el('small'));li.append(open);
    tiles.set(entry,li);
   }
   const open=li.firstElementChild;
   if(open.title!==entry.name){
-   open.setAttribute('aria-label','放大 '+entry.name);open.title=entry.name;
+   open.setAttribute('aria-label',(picker?'选用 ':'放大 ')+entry.name);open.title=entry.name;
    open.children[1].textContent=entry.name;
   }
   if(open.lastElementChild.textContent!==entry.summary)open.lastElementChild.textContent=entry.summary;
@@ -128,27 +179,32 @@ function browseTheme(theme,onClose){
  function filter(preserve=false){
   const top=preserve?icons.scrollTop:0;
   const words=iconWords(search.value);
-  shown=theme.entries.filter(entry=>iconMatch(entry,words));
-  counter.textContent=words.length?shown.length+' / '+theme.entries.length:theme.entries.length+' 个图标';
+  shown=theme.entries.filter(entry=>(!picker||source.value==='all'||entry.saved===(source.value==='saved'))&&iconMatch(entry,words));
+  counter.textContent=shown.length!==theme.entries.length?shown.length+' / '+theme.entries.length:theme.entries.length+' 个图标';
   syncChildren(icons,shown.map(tile));
   icons.hidden=!shown.length;empty.hidden=!!shown.length;icons.scrollTop=top;
  }
- const initial=$('themeSearch').value.trim(),initialWords=iconWords(initial);
+ const initial=picker?'':$('themeSearch').value.trim(),initialWords=iconWords(initial);
  if(initial&&theme.entries.some(entry=>iconMatch(entry,initialWords)))search.value=initial;
  search.oninput=()=>filter();
  search.onkeydown=e=>{
   if(e.key==='Escape'&&!e.isComposing&&search.value){e.preventDefault();search.value='';filter()}
  };
- const message=el('p'),clear=button('清除搜索',()=>{search.value='';filter();search.focus()});
- empty.append(message,clear);
+ const message=el('p'),clear=button(picker?'查看全部':'清除搜索',()=>{search.value='';source.value='all';filter();search.focus()});
+ const add=button('匹配新图标',()=>{$('sheet').close();matchIcon({theme:theme.id,name:search.value.trim()})},'inline-link');
+ empty.append(message,add,clear);
  function update(next){
   theme=next||{id:theme.id,name:theme.name,entries:[]};
   if($('sheetTitle').textContent!==theme.name)$('sheetTitle').textContent=theme.name;
-  message.textContent=!next?'此主题已删除':theme.entries.length?'没有匹配的图标':'这个主题还没有图标。';
-  add.disabled=!next;clear.hidden=!theme.entries.length;
+  message.textContent=!next?'此主题已删除':theme.entries.length?'没有匹配的图标':picker?'这套主题还没有可以复用的图标。':'这个主题还没有图标。';
+  gaps.hidden=!next;
+  if(next)updateThemeGaps(gaps,theme);
+  add.hidden=!theme.missing;clear.hidden=!theme.entries.length;
   filter(true);
  }
- tools.append(field,views,toggle);content.append(tools,icons,empty);layout();update(theme);
+ tools.append(field);if(picker)tools.append(source);tools.append(views);if(!picker)tools.append(toggle);
+ content.append(tools,icons,empty);layout();update(theme);
+ if(picker)search.focus();
  return {id:theme.id,update,visible:()=>$('sheet').open&&icons.isConnected};
 }
 async function applyGalleryTheme(scope,theme,progress,label){
@@ -164,11 +220,10 @@ async function themes(openId){
  box.append(el('p','正在读取主题…','muted'));
  const result=await request('/'+current+'/folders',{browse:true}).catch(err=>{box.replaceChildren();throw err});
  if(!box.isConnected)return;
- const gaps=el('section',undefined,'panel theme-gaps');gaps.hidden=true;
  const grid=el('div',undefined,'theme-cards'),empty=el('div',undefined,'panel blank');
  const noThemes=el('div',undefined,'panel blank');
  noThemes.append(el('h2','还没有保存的主题'),el('p','生成一组图标后，就可以在这里预览和应用。'),action('前往图标生成',generate));
- box.replaceChildren(gaps,grid,empty,noThemes);
+ box.replaceChildren(grid,empty,noThemes);
  const addMissing=button('匹配新图标',()=>matchIcon({name:$('themeSearch').value.trim()}));
  empty.append(el('p','没有找到匹配的主题或图标'),addMissing,button('清除搜索',()=>{$('themeSearch').value='';filter();$('themeSearch').focus()}));
  const icon=id=>$(id).content.cloneNode(true);
@@ -206,11 +261,14 @@ async function themes(openId){
   }
   ops.append(edit,remove,apply);
   const line=el('div',undefined,'theme-meta'),summary=el('div'),title=el('h2'),open=button('',()=>browse(t),'theme-open');
-  const count=el('p',undefined,'muted');
+  const coverage=el('div',undefined,'theme-coverage'),count=el('span',undefined,'muted');
+  const gaps=button('',()=>matchIcon({theme:t.id,gaps:true}),'inline-link theme-undesigned');
+  const promptHint=el('small','可在补图页填写主题提示词。','muted');
   open.setAttribute('aria-haspopup','dialog');title.append(open);
-  summary.append(title,count);line.append(summary,ops);
-  card.append(preview,line,progress,label);
-  function update(next,index,metadata){
+  summary.append(title);line.append(summary,ops);
+  coverage.append(count,gaps,promptHint);
+  card.append(preview,line,coverage,progress,label);
+  function update(next,index,metadata,inventory){
    if(next.name!==t.name){
     t.name=next.name;
     open.title=open.textContent=t.name;open.setAttribute('aria-label','浏览主题：'+t.name);
@@ -233,8 +291,14 @@ async function themes(openId){
     return images.get(entry);
    });
    syncChildren(preview,thumbs.length?thumbs:[placeholder]);
-   const text=t.entries.length+' 个图标';
-   if(count.textContent!==text)count.textContent=text;
+   // Count only saved artwork for this machine's designable items. A draft,
+   // a reference image and icons from other themes do not fill a gap.
+   const saved=new Set(t.entries.map(e=>String(e.item)));
+   t.missing=inventory.reduce((n,id)=>saved.has(id)?n:n+1,0);
+   t.hasStyle=!!next.style?.trim();
+   count.textContent='已设计 '+(inventory.length-t.missing)+' / '+inventory.length;
+   updateThemeGaps(gaps,t);
+   promptHint.hidden=t.hasStyle||!t.missing;
    apply.disabled=!t.entries.length;
   }
   return {theme:t,card,update};
@@ -251,12 +315,12 @@ async function themes(openId){
  }
  function refresh(data,initial=false){
   const top=window.scrollY,list=data.themes||data;
-  const ids=new Set(list.map(t=>t.id));
+  const ids=new Set(list.map(t=>t.id)),inventory=Object.keys(data.metadata||{});
   for(const id of cards.keys())if(!ids.has(id))cards.delete(id);
   const nodes=list.map((t,i)=>{
    if(!cards.has(t.id))cards.set(t.id,createCard(t.id));
    const entry=cards.get(t.id);
-   entry.update(t,i,data.metadata);
+   entry.update(t,i,data.metadata,inventory);
    return entry.card;
   });
   syncChildren(grid,nodes);
@@ -264,9 +328,6 @@ async function themes(openId){
   filter();
   if(browser?.visible())browser.update(cards.get(browser.id)?.theme);
   if(!initial&&window.scrollY!==top)window.scrollTo(0,top);
-  showGaps(current,gaps,list).catch(err=>{
-   if(initial&&gaps.isConnected){gaps.hidden=false;gaps.textContent=err.message}
-  });
  }
  $('themeSearch').oninput=filter;refresh(result,true);
  if(openId){
@@ -275,36 +336,20 @@ async function themes(openId){
  }
  stopGallery=()=>{$('themeSearch').oninput=null;stopGallery=null;};
 }
-function generate(prefill){stopGallery?.();return generationMode==='match'?openMatchPage('dock',prefill):openIconPage('dock')}
-function matchIcon(prefill={}){generationMode='match';return generate(prefill).catch(fail)}
-async function showGaps(current,gaps,list){
- const info=await request('/'+current+'/coverage');
- if(!gaps.isConnected)return;
- gaps.replaceChildren();gaps.hidden=!info.missing.length;
- if(!info.missing.length)return;
- // Private backups do not have a style prompt and cannot be extended.
- const count=info.missing.length;
- const line=el('p'),first=info.missing[0];
- line.append(el('strong',count+' 个应用缺少图标'),'　'+info.missing.slice(0,3).map(i=>i.name).join('、')+(count>3?' 等':''));
- const fill=i=>{$('sheet').close();matchIcon({name:i.name,themes:i.themes})};
- const open=button(count>1?'查看缺少的图标':'去匹配',()=>{
-  if(count===1)return fill(first);
-  const content=dialog('缺少的图标 · '+count);
-  for(const row of info.missing){
-   const wrap=el('div',undefined,'gap-actions'),title=el('div');
-   title.append(el('strong',row.name),el('p',list.filter(t=>row.themes.includes(t.id)).map(t=>t.name).join('、'),'muted'));
-   wrap.append(title,button('去匹配',()=>fill(row)));content.append(wrap);
-  }
- });
- gaps.append(line,open);gaps.hidden=false;
+function generate(prefill={}){
+ stopGallery?.();
+ if(generationMode!=='match')return openIconPage();
+ if(prefill.single||prefill.name||prefill.item)return openMatchPage('dock',prefill);
+ return openSupplementPage(prefill);
 }
+function matchIcon(prefill={}){generationMode='match';return generate(prefill).catch(fail)}
 function tutorial(){
  const content=dialog('第一次制作图标');
  const steps=el('ol',undefined,'tutorial-steps');
  const topics=[
   ['先看本机应用','图标生成页列出本机应用、开始菜单和托盘图标。展开「主题参考」选择一套风格，也可以沿用应用原图。'],
-  ['配置图片服务','在「系统设置」填写图片服务的 API Key 和模型。生成时会向图片服务发送应用名称、描述、提示词及所选参考图，可能产生费用。'],
-  ['选择生成方式','制作新风格时选「生成整套主题」，勾选要绘制的图标。给已有主题补图时选「匹配新图标」，填写名称和功能，选择目标主题。'],
+  ['配置图片服务','在「系统设置」添加 API Key，分别命名并选中要用的密钥。保存后，生成任务会向图片服务发送应用名称、描述、提示词及所选参考图，可能产生费用。'],
+  ['选择生成方式','制作新风格时选「生成整套主题」。给已有主题补图时，点该套的「未设计图标」，勾选多项后点「生成所选」。在每行选一枚候选，再点「存入主题」一次保存。'],
   ['保存并应用','每组候选中点选一枚，保存主题。在「我的主题」点「应用」即可替换 SunnyDock 内匹配的图标，其他应用的图标保持原样。']
  ];
  topics.forEach(([title,text],i)=>{
@@ -319,7 +364,7 @@ function tutorial(){
 $('createIcons').onclick=()=>{generationMode='whole';generate().catch(fail)};
 $('gallery').onclick=()=>themes().catch(fail);
 $('generatePage').onclick=()=>generate().catch(fail);
-$('preferences').onclick=()=>window.chrome.webview.postMessage('configure');
+$('preferences').onclick=configureImages;
 $('tutorial').onclick=tutorial;
 $('closeSheet').onclick=()=>$('sheet').close();
 for(const [id,mode] of [['wholeMode','whole'],['matchMode','match']]){

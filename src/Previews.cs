@@ -2,13 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
-using System.Windows.Media.Animation;
 
 // A normal (non-layered) top-level HWND lets DWM composite the source windows
 // directly. No screenshots, window activation or restoring minimized apps.
@@ -32,6 +32,8 @@ public class PreviewShelf {
         public Window view;
         public IntPtr source,thumb;
         public int pid;
+        public Action activate,remove;
+        public Action<int> scroll;
         public bool Valid {get{int id;return IsWindowVisible(source)&&GetWindowThreadProcessId(source,out id)!=0&&id==pid;}}
         public void Release(){
             if(thumb!=IntPtr.Zero)DwmUnregisterThumbnail(thumb);
@@ -40,12 +42,14 @@ public class PreviewShelf {
     }
     readonly Dock owner;
     readonly List<Card> cards=new List<Card>();
+    readonly Stack<Window> spare=new Stack<Window>();
+    readonly DispatcherTimer trim=new DispatcherTimer{Interval=TimeSpan.FromSeconds(10)};
     readonly DispatcherTimer delay=new DispatcherTimer(),hide=new DispatcherTimer(),watch=new DispatcherTimer();
     FrameworkElement anchor;
     DockApp app;
-    int first;
+    int first,revision;
     public bool IsOpen {get{return cards.Count>0;}}
-    bool Over {get{return (anchor!=null&&anchor.IsMouseOver)||cards.Any(c=>c.view.IsMouseOver||c.view.ContextMenu.IsOpen);}}
+    bool Over {get{return (anchor!=null&&anchor.IsMouseOver)||cards.Any(c=>c.view.IsMouseOver||(c.view.ContextMenu!=null&&c.view.ContextMenu.IsOpen));}}
     public PreviewShelf(Dock owner){
         this.owner=owner;
         delay.Interval=TimeSpan.FromMilliseconds(360);
@@ -61,8 +65,9 @@ public class PreviewShelf {
             if(!Over&&!hide.IsEnabled)hide.Start();
             if(cards.Any(c=>!c.Valid))Redraw();
         };
-        owner.IsVisibleChanged+=delegate{if(!owner.IsVisible)Dismiss();};
-        owner.Closed+=delegate{Dismiss();};
+        trim.Tick+=delegate{Trim();};
+        owner.IsVisibleChanged+=delegate{if(!owner.IsVisible){Dismiss();Trim();}};
+        owner.Closed+=delegate{Dismiss();Trim();};
     }
     public void Hover(FrameworkElement anchor,DockApp app){
         hide.Stop();
@@ -76,19 +81,64 @@ public class PreviewShelf {
         if(IsOpen)hide.Start();
         else{anchor=null;app=null;}
     }
+    // Reuse only the common one- and two-window cases. Never retain the
+    // source thumbnail, icon, menu or app callbacks while hidden.
+    Window TakeWindow(){
+        while(spare.Count>0){
+            var cached=spare.Pop();
+            if(new WindowInteropHelper(cached).Handle!=IntPtr.Zero)return cached;
+        }
+        var w=new Window{
+            Owner=owner,Title="SunnyDock · 预览",WindowStyle=WindowStyle.None,
+            ShowActivated=false,ShowInTaskbar=false,ResizeMode=ResizeMode.NoResize,Topmost=true,
+            WindowStartupLocation=WindowStartupLocation.Manual,Cursor=Cursors.Hand,
+            Background=new LinearGradientBrush(Color.FromRgb(85,114,152),Color.FromRgb(36,54,82),74)
+        };
+        w.SourceInitialized+=delegate{
+            Shell.InitWindow(w,false);
+            var handle=new WindowInteropHelper(w).Handle;
+            int round=2,stroke=-2;
+            DwmSetWindowAttribute(handle,33,ref round,4);
+            DwmSetWindowAttribute(handle,34,ref stroke,4);
+        };
+        w.Closed+=delegate{var c=w.Tag as Card;if(c!=null)c.Release();};
+        w.MouseEnter+=delegate{hide.Stop();};
+        w.MouseLeave+=delegate{if(w.Tag!=null)Leave();};
+        w.MouseLeftButtonUp+=delegate{var c=w.Tag as Card;if(c!=null)c.activate();};
+        w.MouseUp+=delegate(object sender,MouseButtonEventArgs e){
+            var c=w.Tag as Card;if(c!=null&&e.ChangedButton==MouseButton.Middle)c.remove();
+        };
+        w.MouseWheel+=delegate(object sender,MouseWheelEventArgs e){
+            var c=w.Tag as Card;if(c!=null)c.scroll(e.Delta);
+        };
+        return w;
+    }
+    void Trim(){
+        trim.Stop();
+        while(spare.Count>0)try{spare.Pop().Close();}catch(InvalidOperationException){}
+    }
     void Free(){
+        revision++;
         watch.Stop();
+        if(cards.Count==0){hide.Stop();return;}
         var items=cards.ToArray();cards.Clear();
         foreach(var c in items){
             c.Release();
-            try{if(c.view.IsVisible)c.view.Close();}catch(InvalidOperationException){}
+            try{
+                var w=c.view;w.Tag=null;
+                if(w.ContextMenu!=null)w.ContextMenu.IsOpen=false;
+                if(w.IsVisible&&owner.IsVisible&&spare.Count<2){
+                    w.Hide();w.Content=null;w.ContextMenu=null;spare.Push(w);
+                }else w.Close();
+            }catch(InvalidOperationException){}
         }
+        trim.Stop();if(spare.Count>0)trim.Start();
         hide.Stop();
     }
     public void Dismiss(){
         delay.Stop();Free();anchor=null;app=null;first=0;
     }
-    void Redraw(){
+    async void Redraw(){
         try{
             var focus=anchor;var current=app;Free();anchor=focus;app=current;
             if(anchor==null||!anchor.IsVisible||app==null||!owner.IsVisible){Dismiss();return;}
@@ -105,29 +155,27 @@ public class PreviewShelf {
             double bottom=point.Y/sy-20;
             double capW=Math.Min(targets.Length==1?226:198,b.Width/sx-24);
             double capH=Math.Min(targets.Length==1?149:128,(available-(count-1)*9)/count);
+            int ticket=revision;
             for(int i=0;i<count;i++){
+                // Show the nearest preview first and let input and rendering
+                // run between additional native window registrations.
+                if(i>0){
+                    await Task.Delay(16);
+                    if(ticket!=revision)return;
+                    if(!focus.IsVisible||!owner.IsVisible){Dismiss();return;}
+                }
                 IntPtr h=targets[first+i];
                 var c=new Card{source=h};GetWindowThreadProcessId(h,out c.pid);
                 var caption=app.Title(h);
                 if(String.IsNullOrWhiteSpace(caption))caption=app.Name;
-                var w=c.view=new Window{
-                    Owner=owner,Title="SunnyDock · 预览",WindowStyle=WindowStyle.None,
-                    ShowActivated=false,ShowInTaskbar=false,ResizeMode=ResizeMode.NoResize,Topmost=true,
-                    WindowStartupLocation=WindowStartupLocation.Manual,Cursor=Cursors.Hand,
-                    Background=new LinearGradientBrush(Color.FromRgb(85,114,152),Color.FromRgb(36,54,82),74)
-                };
+                var w=c.view=TakeWindow();
                 cards.Add(c);
                 var fallback=new StackPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(6)};
                 fallback.Children.Add(new Image{Source=app.Icon,Width=31,Height=31});
                 fallback.Children.Add(new TextBlock{Text=caption,TextTrimming=TextTrimming.CharacterEllipsis,
                     FontSize=11,Foreground=Brushes.White,TextAlignment=TextAlignment.Center,Margin=new Thickness(0,5,0,0)});
                 w.Content=fallback;
-                w.SourceInitialized+=delegate{Shell.InitWindow(w,false);};
-                w.Closed+=delegate{c.Release();};
                 var handle=new WindowInteropHelper(w).EnsureHandle();
-                int round=2,stroke=-2;
-                DwmSetWindowAttribute(handle,33,ref round,4);
-                DwmSetWindowAttribute(handle,34,ref stroke,4);
                 Extent size=new Extent();
                 if(!c.Valid||DwmRegisterThumbnail(handle,h,out c.thumb)!=0||DwmQueryThumbnailSourceSize(c.thumb,out size)!=0||size.w<32||size.h<24){
                     c.Release();size.w=168;size.h=96;
@@ -140,19 +188,17 @@ public class PreviewShelf {
                 var menu=new ContextMenu();
                 var show=new MenuItem{Header=(caption.Length>32?caption.Substring(0,32)+"…":caption).Replace("_","__")};
                 var close=new MenuItem{Header="关闭窗口",InputGestureText="中键"};
-                Action activate=delegate{bool valid=c.Valid;Dismiss();if(valid)current.Activate(h);};
-                Action remove=delegate{if(c.Valid)PostMessage(h,16,IntPtr.Zero,IntPtr.Zero);if(targets.Length==1)Dismiss();};
-                show.Click+=delegate{activate();};close.Click+=delegate{remove();};
+                c.activate=delegate{bool valid=c.Valid;Dismiss();if(valid)current.Activate(h);};
+                c.remove=delegate{if(c.Valid&&PostMessage(h,16,IntPtr.Zero,IntPtr.Zero))Shell.Later(180,Shell.Refresh);if(targets.Length==1)Dismiss();};
+                show.Click+=delegate{c.activate();};close.Click+=delegate{c.remove();};
                 menu.Items.Add(show);menu.Items.Add(close);w.ContextMenu=menu;
-                w.MouseEnter+=delegate{hide.Stop();};
-                w.MouseLeave+=delegate{Leave();};
-                w.MouseLeftButtonUp+=delegate{activate();};
-                w.MouseUp+=delegate(object sender,MouseButtonEventArgs e){if(e.ChangedButton==MouseButton.Middle)remove();};
-                w.MouseWheel+=delegate(object sender,MouseWheelEventArgs e){
-                    int next=Math.Max(0,Math.Min(targets.Length-count,first+(e.Delta>0?1:-1)));
+                c.scroll=delegate(int delta){
+                    int next=Math.Max(0,Math.Min(targets.Length-count,first+(delta>0?1:-1)));
                     if(next!=first){first=next;Redraw();}
                 };
+                w.Tag=c;
                 w.Show();
+                if(ticket!=revision)return;
                 if(c.thumb!=IntPtr.Zero){
                     Box bounds;
                     if(GetWindowRect(handle,out bounds)){
@@ -162,9 +208,6 @@ public class PreviewShelf {
                         else if(!IsIconic(h))fallback.Visibility=Visibility.Hidden;
                     }
                 }
-                if(SystemParameters.ClientAreaAnimation)w.BeginAnimation(Window.TopProperty,
-                    new DoubleAnimation(w.Top+10,w.Top,TimeSpan.FromMilliseconds(145+i*10)){
-                        FillBehavior=FillBehavior.Stop,EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut}});
             }
             watch.Start();
         }catch(Exception ex){Shell.Log("Preview: "+ex.Message);Dismiss();}

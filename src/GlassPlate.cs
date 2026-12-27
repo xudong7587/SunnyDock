@@ -35,63 +35,31 @@ public sealed class GlassPlate : Decorator {
             BlurRadius=14,ShadowDepth=3,Direction=270};
     }
     public event Action MaterialChanged;
-    public void UseLight(GlassPlate outer,bool autoArrow,bool matchDock=false){
-        var quota=Child as QuotaFace;
-        var image=autoArrow?Child as Image:null;
-        var dark=image==null?null:image.Source;
-        var bright=image==null?null:((Image)AppArtwork.Create("up-light",null,16,false,false)).Source;
-        var clear=new SolidColorBrush(Color.FromArgb(matchDock?(byte)0:(byte)28,255,255,255));clear.Freeze();
-        Background=clear;BorderBrush=Brushes.Transparent;
-        Effect=new DropShadowEffect{Color=Color.FromRgb(12,20,34),Direction=270,ShadowDepth=2.3,BlurRadius=6,Opacity=.0046*31};
-        BitmapSource previous=null;
-        Int32Rect lastRect=Int32Rect.Empty;
-        int lastShadow=-1;
-        Action refresh=delegate{
-            if(!IsLoaded||ActualWidth<2||outer.ActualWidth<2||outer.ActualHeight<2)return;
-            var brush=outer.Background as ImageBrush;
-            var src=brush==null?null:brush.ImageSource as BitmapSource;
-            if(src==null)return;
-            try{
-                Point a=TranslatePoint(new Point(0,0),outer);
-                Point b=TranslatePoint(new Point(ActualWidth,ActualHeight),outer);
-                double sx=src.PixelWidth/outer.ActualWidth,sy=src.PixelHeight/outer.ActualHeight;
-                int w=Math.Min(src.PixelWidth,(int)Math.Round((b.X-a.X)*sx));
-                int h=Math.Min(src.PixelHeight,(int)Math.Round((b.Y-a.Y)*sy));
-                if(w<=0||h<=0)return;
-                int left=Math.Max(0,Math.Min(src.PixelWidth-w,(int)Math.Round(a.X*sx)));
-                int top=Math.Max(0,Math.Min(src.PixelHeight-h,(int)Math.Round(a.Y*sy)));
-                var rect=new Int32Rect(left,top,w,h);
-                var f=Looks.Now;
-                if(matchDock&&lastShadow!=f.shadow){
-                    Effect=new DropShadowEffect{Color=Color.FromRgb(12,12,13),Direction=270,ShadowDepth=1.7,BlurRadius=7.3,Opacity=.0046*f.shadow};
-                    lastShadow=f.shadow;
-                }
-                if(src==previous&&lastRect==rect)return;
-                var part=new CroppedBitmap(src,rect);part.Freeze();
-                bool white;
-                if(matchDock){
-                    double film;
-                    Background=Glass.DockTile(part,Width,Radius,f,Looks.data.mode,out white,out film);
-                    FilmOpacity=film;BorderBrush=Glass.Rim(f);
-                }else Background=Glass.LightTile(part,Width,Radius,out white);
-                if(quota!=null)quota.LightInk=white;
-                if(image!=null)image.Source=white?bright:dark;
-                previous=src;lastRect=rect;
-            }catch{Background=clear;}
-        };
-        // At first launch the children can load before the canvas arranges the
-        // outer lens. Resolve the crop after that layout, once per change.
-        bool pending=false;
-        Action afterLayout=delegate{
-            if(pending||!IsLoaded)return;
-            pending=true;
-            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ContextIdle,new Action(delegate{
-                pending=false;
-                if(IsLoaded)refresh();
-            }));
-        };
-        Loaded+=delegate{outer.MaterialChanged+=afterLayout;refresh();afterLayout();};
-        Unloaded+=delegate{outer.MaterialChanged-=afterLayout;};
+    internal void NotifyMaterial(){if(MaterialChanged!=null)MaterialChanged();}
+    byte[] toneSample;
+    internal DesktopFrame.EdgeColors InkEdges;
+    internal bool PreferWhiteInk(FrameworkElement marker,bool? previousWhite){
+        var brush=Background as ImageBrush;
+        var image=brush==null?null:brush.ImageSource as BitmapSource;
+        if(image==null||marker==null||!marker.IsLoaded||ActualWidth<1||ActualHeight<1)
+            return previousWhite??false;
+        var p=marker.TranslatePoint(new Point(marker.ActualWidth*.5,marker.ActualHeight*.5),this);
+        if(InkEdges!=null){
+            double tone=InkEdges.Brightness(p.X/ActualWidth);
+            return tone*(1-filmOpacity)+255*filmOpacity<(previousWhite==null?135:previousWhite.Value?147:123);
+        }
+        int w=Math.Min(21,image.PixelWidth),h=Math.Min(15,image.PixelHeight);
+        int x=Math.Max(0,Math.Min(image.PixelWidth-w,(int)(p.X*image.PixelWidth/ActualWidth)-w/2));
+        int y=Math.Max(0,Math.Min(image.PixelHeight-h,(int)(p.Y*image.PixelHeight/ActualHeight)-h/2));
+        // The optical texture stores RGB even where alpha is zero. Include
+        // the separate film, then hold the last ink through mid-tone noise.
+        if(toneSample==null)toneSample=new byte[21*15*4];
+        image.CopyPixels(new Int32Rect(x,y,w,h),toneSample,w*4,0);
+        double sum=0;
+        for(int i=0;i<w*h*4;i+=4)
+            sum+=.2126*toneSample[i+2]+.7152*toneSample[i+1]+.0722*toneSample[i];
+        double luma=sum/(w*h)*(1-filmOpacity)+255*filmOpacity;
+        return luma<(previousWhite==null?135:previousWhite.Value?147:123);
     }
     double filmOpacity;
     public double FilmOpacity {
@@ -100,7 +68,7 @@ public sealed class GlassPlate : Decorator {
     }
     public Brush Background {
         get{return background??(panel?panelFilm:tileFilm);}
-        set{if(background==value)return;background=value;slices=null;InvalidateVisual();if(MaterialChanged!=null)MaterialChanged();}
+        set{if(background==value)return;background=value;slices=null;InvalidateVisual();NotifyMaterial();}
     }
     public Brush BorderBrush {
         get{return borderBrush??lip;}
@@ -157,16 +125,21 @@ public sealed class GlassPlate : Decorator {
     }
 
     ImageBrush[] slices;
+    Geometry outline;
+    Pen edge;
+    Size outlineSize;
+    double outlineRadius;
     double endWidth;
-    static ImageBrush Slice(ImageSource image,double x,double w){
-        var b=new ImageBrush(image){Viewbox=new Rect(x,0,w,image.Height),
+    ImageBrush Slice(ImageSource image,double x,double w){
+        var b=new ImageBrush(image){Viewbox=new Rect(x,0,w,image.Height),Opacity=Background.Opacity,
             ViewboxUnits=BrushMappingMode.Absolute,Stretch=Stretch.Fill};
-        b.Freeze();return b;
+        if(image.IsFrozen)b.Freeze();
+        return b;
     }
     void Paint(DrawingContext dc,Geometry outline,double w,double h){
         var image=Background as ImageBrush;
         ImageSource src=image==null?null:image.ImageSource;
-        if(src==null||Math.Abs(w-src.Width)<.05||Math.Abs(h-src.Height)>.6){
+        if(src==null||Math.Abs(w-src.Width)<.67||Math.Abs(h-src.Height)>.6){
             dc.DrawGeometry(Background,null,outline);return;
         }
         // Lock both lens ends at their original size when magnification widens
@@ -189,9 +162,18 @@ public sealed class GlassPlate : Decorator {
     protected override void OnRender(DrawingContext dc){
         double w=RenderSize.Width,h=RenderSize.Height;
         if(w<1||h<1)return;
-        var outline=Shape(w,h,Glass.Shoulder(radius,w,h));
+        if(outline==null||outlineSize!=RenderSize||outlineRadius!=radius){
+            outline=Shape(w,h,Glass.Shoulder(radius,w,h));
+            outlineSize=RenderSize;outlineRadius=radius;
+        }
         Paint(dc,outline,w,h);
         if(filmOpacity>0){dc.PushOpacity(filmOpacity);dc.DrawGeometry(Brushes.White,null,outline);dc.Pop();}
-        dc.DrawGeometry(null,new Pen(BorderBrush,background==null?.75:.42),outline);
+        if(BorderBrush==Brushes.Transparent)return;
+        double thickness=background==null?.75:.42;
+        if(edge==null||edge.Brush!=BorderBrush||edge.Thickness!=thickness){
+            edge=new Pen(BorderBrush,thickness);
+            if(BorderBrush.IsFrozen)edge.Freeze();
+        }
+        dc.DrawGeometry(null,edge,outline);
     }
 }

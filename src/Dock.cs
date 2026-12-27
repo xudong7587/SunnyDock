@@ -22,50 +22,60 @@ public partial class Dock:Window {
  }
  public readonly Screen screen;
  double sw,sh,k=1,total,baseW;
- const double pad=6.25,boardH=60,side=40,hoverGrowth=.46,hoverLift=2;
+ const double pad=6.25,boardH=60,side=40,windowH=112,hoverGrowth=.46,hoverLift=2;
+ static double IconSize {get{return Looks.data.iconSize;}}
+ readonly ScaleTransform iconScale=new ScaleTransform();
  internal static int BottomGap { get{return Math.Max(0,Math.Min(24,Looks.data.bottomGap));} }
  double gap {get{return BottomGap;}}
  internal static IntPtr SettingsHandle {
     get{return options!=null&&options.IsVisible?new WindowInteropHelper(options).Handle:IntPtr.Zero;}
  }
- double pitch {get{return side+Looks.data.spacing;}}
+ internal static IntPtr ListedSettingsHandle {
+    get{return options!=null&&options.Leaving?IntPtr.Zero:SettingsHandle;}
+ }
+ double pitch {get{return IconSize+Looks.data.spacing;}}
  readonly LiveLens lens;
- const string reporter="tray:cwusagereporter";
  PreviewShelf shelf;
  QuickPanel quick;
  Canvas canvas=new Canvas();
  GlassPlate plate=new GlassPlate(14,true);
- Border separator;
+ readonly Border plateLayer=new Border{RenderTransformOrigin=new Point(.5,.5)};
+ readonly ScaleTransform stretch=new ScaleTransform();
+ readonly BitmapCache boardCache=new BitmapCache();
+ readonly BitmapCache glyphCache=new BitmapCache();
+ readonly WidgetInk ink;
+ readonly WidgetMaterial buttonGlass=new WidgetMaterial();
  class Tile{
     public Border slot;public FrameworkElement icon;public double start,pitch,weight,velocity;public bool grow;
     public TranslateTransform offset=new TranslateTransform();
     public ScaleTransform zoom=new ScaleTransform();
     public TranslateTransform lift=new TranslateTransform();
-    public DockApp app;public Border dot;public string right;public Action click;
+    public DockApp app;public Border dot;public string right,artKey;public Action click;
  }
  List<Tile> tiles=new List<Tile>();
  List<MacClock> clocks=new List<MacClock>();
- string signature;bool animating;int ticks;TimeSpan previousFrame;
+ string signature,frameSignature;bool animating;int ticks;TimeSpan previousFrame;
  public Dock(Screen s){
-    screen=s;lens=new LiveLens(plate);shelf=new PreviewShelf(this);quick=new QuickPanel(this);WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;AllowsTransparency=true;
+    screen=s;lens=new LiveLens(plate,canvas);ink=new WidgetInk(plate);shelf=new PreviewShelf(this);quick=new QuickPanel(this);WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;AllowsTransparency=true;
     ShowInTaskbar=false;Topmost=true;ShowActivated=false;Background=Brushes.Transparent;
     Title="SunnyDock · "+s.DeviceName;
-    Content=canvas;Width=360;Height=104;Left=-4000;Top=-4000;
+    plateLayer.Child=plate;plateLayer.RenderTransform=stretch;plateLayer.CacheMode=boardCache;
+    Content=canvas;Width=360;Height=windowH;Left=-4000;Top=-4000;
     SourceInitialized+=delegate{Shell.InitWindow(this,s.Primary);};
     MouseRightButtonUp+=delegate(object o,MouseButtonEventArgs e){if(!e.Handled)Menu(null);};
     MouseEnter+=delegate{Animate();};MouseMove+=delegate{Animate();};MouseLeave+=delegate{Animate();};
-    AllowDrop=true;
-    DragOver+=delegate(object o,DragEventArgs e){e.Effects=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Link:DragDropEffects.None;e.Handled=true;};
-    Drop+=delegate(object o,DragEventArgs e){
-       var paths=e.Data.GetData(DataFormats.FileDrop) as string[];if(paths==null)return;
-       foreach(var p in paths.Take(16))DockApps.PinFile(p);Shell.Refresh();
+    BindDrops();
+    Closed+=delegate{
+        FinishMotion();
+        if(animating)CompositionTarget.Rendering-=Frame;
+        if(overflow!=null)overflow.IsOpen=false;
+        if(commands!=null)commands.IsOpen=false;
     };
-    Closed+=delegate{if(animating)CompositionTarget.Rendering-=Frame;};
  }
  public void Position(){
     double dpi=PresentationSource.FromVisual(this).CompositionTarget.TransformToDevice.M11;
     var b=screen.Bounds;sw=b.Width/dpi;sh=b.Height/dpi;
-    Width=Math.Min(sw,(baseW+116)*k);Height=104*k;
+    Width=Math.Min(sw,(baseW+144)*k);Height=windowH*k;
     Left=b.Left/dpi+(sw-Width)/2;Top=b.Bottom/dpi-Height;
  }
  internal string DescribeArea(){
@@ -75,11 +85,11 @@ public partial class Dock:Window {
  }
  void ApplyScale(){
     if(baseW<1||sw<1)return;
+    iconScale.ScaleX=iconScale.ScaleY=IconSize/side;
     total=pad;
     foreach(var tile in tiles){
         tile.start=total;
-        tile.pitch=tile.click==null?22.5:tile.icon.Width+Looks.data.spacing;
-        if(double.IsNaN(tile.pitch))tile.pitch=pitch;
+        tile.pitch=tile.click==null?22.5:pitch;
         tile.slot.Width=tile.pitch;total+=tile.pitch;
     }
     baseW=total+pad;
@@ -94,15 +104,26 @@ public partial class Dock:Window {
     DockWorkArea.Publish(new WindowInteropHelper(this).Handle,
         (int)Math.Ceiling((boardH+gap)*k*source.CompositionTarget.TransformToDevice.M22));
     canvas.RenderTransform=new ScaleTransform(k,k);
-    plate.Width=baseW;plate.Height=boardH;Canvas.SetTop(plate,104-gap-boardH);
-    Canvas.SetLeft(plate,(Width/k-baseW)/2);
-    foreach(var t in tiles){Canvas.SetLeft(t.slot,(Width/k-baseW)/2+t.start);Canvas.SetTop(t.slot,104-gap-boardH);}
+    // Cache the finished material, including its shadow. Keep a bounded
+    // texture even on very wide monitors, and leave room for magnification.
+    double resolution=k*source.CompositionTarget.TransformToDevice.M11;
+    boardCache.RenderAtScale=Math.Min(4096.0/(baseW+32),Math.Max(1,Math.Min(3,resolution)));
+    glyphCache.RenderAtScale=Math.Min(4,Math.Max(1,Math.Ceiling(resolution*1.4*2)/2));
+    stretch.ScaleX=1;
+    plate.Width=baseW;plate.Height=boardH;Canvas.SetTop(plateLayer,windowH-gap-boardH);
+    Canvas.SetLeft(plateLayer,(Width/k-baseW)/2);
+    foreach(var t in tiles){Canvas.SetLeft(t.slot,(Width/k-baseW)/2+t.start);Canvas.SetTop(t.slot,windowH-gap-boardH);}
  }
  internal double LensScale {get{return k;}}
  public void Coat(){
+    FinishMotion();
     ApplyScale();
-    if(separator!=null)separator.Background=Ink(Looks.data.whiteDivider?"#AFFFFFFF":"#AA000000");
     lens.PaintDock(baseW,boardH);
+    CoatButtons();
+    ink.Refresh();
+ }
+ internal void CoatButtons(){
+    buttonGlass.Apply(plate,tiles.Select(t=>t.icon).OfType<GlassPlate>(),1);
  }
  static new FrameworkElement Icon(ImageSource src,double size,string name){
     if(src==null)return new Border{Width=size,Height=size,CornerRadius=new CornerRadius(size*.26),Background=Ink("#E6F2F6FC"),Child=new TextBlock{Text=name.Substring(0,Math.Min(name.Length,2)),Foreground=Ink("#253455"),FontFamily=new FontFamily("Segoe UI"),FontSize=size*.44,FontWeight=FontWeights.Bold,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center}};
@@ -110,22 +131,26 @@ public partial class Dock:Window {
     RenderOptions.SetBitmapScalingMode(img,BitmapScalingMode.HighQuality);return img;
  }
  internal static FrameworkElement Art(DockApp a,double size){
+    if(a!=null&&a.Program!=null)return a.Program.Icon(size);
     string key=a==null?"win":a.Key;
     var art=IconStore.Get(key);
     return AppArtwork.Create(key,art??(a==null?null:a.Icon),size,Looks.data.frames,
         art!=null||String.Equals(key,Shell.Exe,StringComparison.OrdinalIgnoreCase));
  }
- static FrameworkElement Glyph(string kind){return kind=="win"?Art(null,side):AppArtwork.Create(kind,null,kind=="up"?16:28,false,false);}
  Tile Add(FrameworkElement child,double pitch,string text,Action action,bool grow){
     var t=new Tile{start=total,pitch=pitch,icon=child,grow=grow,click=action};
     total+=pitch;
     var box=new Grid{Background=Brushes.Transparent};
     child.VerticalAlignment=VerticalAlignment.Center;child.HorizontalAlignment=HorizontalAlignment.Center;
-    child.Margin=new Thickness(0);child.RenderTransformOrigin=new Point(.5,1);
-    var tx=new TransformGroup();tx.Children.Add(t.zoom);tx.Children.Add(t.lift);child.RenderTransform=tx;
-    child.Effect=Shade(grow?3.9:1.8,grow?1.15:.65,grow?.31:.26);
-    box.Children.Add(child);
-    if(action==null)child.Effect=null;
+    child.Margin=new Thickness(0);
+    if(grow)child.LayoutTransform=iconScale;
+    var tx=new TransformGroup();tx.Children.Add(t.zoom);tx.Children.Add(t.lift);
+    if(action!=null)child.Effect=Shade(grow?3.9:1.8,grow?1.15:.65,grow?.31:.26);
+    // Transform the cache as a unit. Scaling the source inside it would
+    // force re-rasterization of the icon and its shadow on every frame.
+    box.Children.Add(new Border{Child=child,HorizontalAlignment=HorizontalAlignment.Center,
+        VerticalAlignment=VerticalAlignment.Center,RenderTransformOrigin=new Point(.5,1),
+        RenderTransform=tx,CacheMode=grow?glyphCache:null});
     t.slot=new Border{Width=pitch,Height=boardH,RenderTransform=t.offset,Child=box};
     if(action!=null){
        t.slot.Cursor=Cursors.Hand;t.slot.ToolTip=text;
@@ -134,99 +159,113 @@ public partial class Dock:Window {
     tiles.Add(t);canvas.Children.Add(t.slot);
     return t;
  }
- void Divider(){separator=new Border{Width=.56,Height=32,CornerRadius=new CornerRadius(.28),IsHitTestVisible=false};Add(separator,22.5,"",null,false);}
- static FrameworkElement PlateIcon(FrameworkElement icon,double size){
-    icon.HorizontalAlignment=HorizontalAlignment.Center;icon.VerticalAlignment=VerticalAlignment.Center;
-    return new GlassPlate(10.5*size/side,false){Width=size,Height=size,Child=icon};
- }
  static void SelectTray(string key,bool right){
-    if(key=="cw")key=reporter;
-    var entry=Shell.tray.FirstOrDefault(a=>a.Key==key)??DockTray.Hidden.FirstOrDefault(a=>a.Key==key);
+    var entry=TrayPin.Resolve(key);
     if(entry!=null)entry.Click(right);
  }
- Tile AddCw(){
-    // WPF supplies the system click count on button down. Defer activation
-    // to Bind's normal click commit, so dragging never opens the reporter.
-    bool twice=false;
-    var tile=Add(PlateIcon(new QuotaFace{Width=36,Height=36},side),pitch,"CW · 双击打开",delegate{
-       var entry=Shell.tray.FirstOrDefault(a=>a.Key==reporter)??DockTray.Hidden.FirstOrDefault(a=>a.Key==reporter);
-       if(!DockTray.NotifyCw(entry,twice)&&entry!=null&&!twice)entry.Click(false);
-    },true);
-    tile.slot.PreviewMouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){
-       twice=e.ClickCount%2==0;
-    };
-    return tile;
- }
  void BuildRight(){
-    var ids=new List<string>{"up"};
-    foreach(var item in Shell.tray){
-       string id=item.Key==reporter?"cw":item.Key;
-       if(!String.IsNullOrEmpty(id)&&!ids.Contains(id))ids.Add(id);
-    }
-    ids.AddRange(new[]{"control","clock","date"});
-    if(!ids.Contains("cw"))ids.Add("cw");
-    var order=Looks.data.rightOrder??new List<string>();
-    foreach(string key in order.Where(ids.Contains).Concat(ids).Distinct()){
+    ink.Quota=null;ink.Divider=null;
+    foreach(string key in Widgets.Visible()){
+       if(ink.Divider==null)Add(ink.MakeDivider(1),22.5,"",null,false);
        Tile tile=null;
+       var face=Widgets.Create(key,side,ink);
        if(key=="control"||key=="up"){
-          var custom=IconStore.Get(key);
-          var glyph=custom==null?Glyph(key):Icon(custom,28,key);
-          if(key=="up")tile=Add(PlateIcon(glyph,side),pitch,"显示隐藏的图标",HiddenIcons,true);
+          if(key=="up")tile=Add(face,pitch,"显示隐藏的图标",HiddenIcons,true);
           else{
-             tile=Add(PlateIcon(glyph,side),pitch,null,delegate{quick.Toggle(tile.slot);},true);
+             tile=Add(face,pitch,null,delegate{quick.Toggle(tile.slot);},true);
              tile.slot.MouseEnter+=delegate{if(pressed==null)quick.Hover(tile.slot);};
              tile.slot.MouseLeave+=delegate{quick.Leave();};
           }
        }else if(key=="date"||key=="clock"){
-          bool date=key=="date";
-          var face=new MacClock(date,date?Looks.data.date:Looks.data.clock){Width=side,Height=side};
-          clocks.Add(face);tile=Add(face,pitch,null,delegate{Shell.Keys(78);},true);
+          if(face is MacClock)clocks.Add((MacClock)face);
+          tile=Add(face,pitch,Widgets.Name(key),delegate{Shell.Keys(78);},true);
+       }else if(key=="cw"){
+          tile=Add(face,pitch,"Codex 用量 · 点击管理账号",delegate{Configure(2,new DockApp{Key="cw"});},true);
        }else{
-          if(key=="cw")tile=AddCw();
-          else{
-             var entry=Shell.tray.First(i=>i.Key==key);
-             var art=IconStore.Get(entry.Key)??entry.Icon;
-             tile=Add(PlateIcon(Icon(art,23,entry.Name??""),32),42,entry.Name,delegate{SelectTray(key,false);},true);
-          }
-          tile.slot.MouseRightButtonUp+=delegate(object o,MouseButtonEventArgs e){e.Handled=true;SelectTray(key,true);};
+          tile=Add(face,pitch,Widgets.Name(key),delegate{SelectTray(key,false);},true);
+          tile.slot.MouseRightButtonUp+=delegate(object o,MouseButtonEventArgs e){e.Handled=true;TrayMenu(key);};
        }
-       var glassTile=tile.icon as GlassPlate;
-       if(glassTile!=null)glassTile.UseLight(plate,key=="up"&&IconStore.Get("up")==null,
-           key=="cw"||key=="up"||key=="control");
+       System.Windows.Automation.AutomationProperties.SetName(tile.slot,Widgets.Name(key));
        tile.right=key;Bind(tile);
     }
  }
- internal void ToggleStart(){
-    if(!IsVisible)return;
+ internal double StartTop {
+    get{
+       double rise=Math.Max(0,IconSize*hoverGrowth+hoverLift-(boardH-IconSize)/2);
+       return plate.PointToScreen(new Point(0,-rise-5)).Y;
+    }
+ }
+ internal bool CanSampleEdges {
+    get{return IsVisible&&!IsMouseOver&&!animating&&motion==null&&pressed==null&&!shelf.IsOpen&&!quick.IsOpen&&
+        (overflow==null||!overflow.IsOpen)&&(commands==null||!commands.IsOpen)&&!SunnyStart.IsOpen;}
+ }
+ void DismissPanels(){
     quick.Dismiss();shelf.Dismiss();
     if(overflow!=null)overflow.IsOpen=false;
     if(commands!=null)commands.IsOpen=false;
+ }
+ internal void ToggleStart(){
+    if(!IsVisible)return;
+    DismissPanels();
     // Account for the fully raised Start icon, even when the mouse press
     // has already begun to collapse the magnification.
-    double rise=Math.Max(0,side*hoverGrowth+hoverLift-(boardH-side)/2);
-    SunnyStart.Toggle(this,plate.PointToScreen(new Point(0,-rise-5)).Y);
+    SunnyStart.Toggle(this,StartTop);
+ }
+ void AddApplication(DockApp app,string artKey){
+    var t=Add(Art(app,side),pitch,app.Name,delegate{},true);
+    t.app=app;t.artKey=artKey;Bind(t);
+    t.dot=new Border{Height=2.25,Width=2.25,IsHitTestVisible=false,Background=Ink("#FF080808"),CornerRadius=new CornerRadius(2),VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(0,0,0,2.1)};
+    ((Grid)t.slot.Child).Children.Add(t.dot);
+    t.slot.MouseRightButtonUp+=delegate(object o,MouseButtonEventArgs e){e.Handled=true;shelf.Dismiss();Menu(t.app);};
+    t.slot.MouseUp+=delegate(object o,MouseButtonEventArgs e){if(e.ChangedButton==MouseButton.Middle)t.app.NewInstance();};
+ }
+ // Keep surviving visuals attached to the canvas. Detaching them throws
+ // away the cached glyph, its shadow, and the material on every widget.
+ void SyncApplications(string[] art){
+    var previous=tiles;
+    var remaining=previous.Where(t=>t.app!=null).ToDictionary(t=>t.artKey);
+    tiles=new List<Tile>{previous[0]};
+    total=pad+previous[0].pitch;
+    for(int i=0;i<art.Length;i++){
+        Tile t;
+        var app=Shell.apps[i];
+        if(!remaining.TryGetValue(art[i],out t)){AddApplication(app,art[i]);continue;}
+        remaining.Remove(art[i]);
+        t.app=app;t.slot.ToolTip=app.Name;
+        tiles.Add(t);total+=t.pitch;
+    }
+    foreach(var old in remaining.Values)canvas.Children.Remove(old.slot);
+    foreach(var t in previous.Skip(1).Where(t=>t.app==null)){tiles.Add(t);total+=t.pitch;}
  }
  public void Populate(){
    if(pressed!=null)return;
-   string id=Looks.revision+"|"+string.Join("|",Shell.apps.Select(a=>a.Key))+"#"+string.Join("|",Shell.tray.Select(a=>a.Key+(a.Icon==null?"0":"1")));
-   if(id!=signature){
-     shelf.Dismiss();quick.Dismiss();signature=id;canvas.Children.Clear();tiles.Clear();clocks.Clear();total=pad;
-     canvas.Children.Add(plate);
-     var start=Add(Glyph("win"),pitch,"开始",ToggleStart,true);
-     System.Windows.Automation.AutomationProperties.SetName(start.slot,"开始");
-     Bind(start,false);
-     foreach(var app in Shell.apps){
-        var t=Add(Art(app,side),pitch,app.Name,delegate{},true);
-        t.app=app;Bind(t);
-        t.dot=new Border{Height=2.25,Width=2.25,IsHitTestVisible=false,Background=Ink("#FF080808"),CornerRadius=new CornerRadius(2),VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(0,0,0,2.1)};
-        ((Grid)t.slot.Child).Children.Add(t.dot);
-        t.slot.MouseRightButtonUp+=delegate(object o,MouseButtonEventArgs e){e.Handled=true;shelf.Dismiss();Menu(t.app);};
-        t.slot.MouseUp+=delegate(object o,MouseButtonEventArgs e){if(e.ChangedButton==MouseButton.Middle)t.app.NewInstance();};
+   var art=Shell.apps.Select(a=>a.Key+"="+LocalStudio.AssetFor(a.Key)+(a.Program==null?"":"/"+a.Program.Id)).ToArray();
+   string frame=Looks.revision+"#"+string.Join("|",Shell.tray.Where(t=>!LocalStudio.Reporter(t.Key)&&!LocalStudio.Reporter(t.Name)&&
+       Widgets.Enabled(t.Key)&&!Widgets.IsWallpaper(t.Key)&&!TrayPin.Pinned(t.PinKey)).Select(a=>a.Key+(a.Icon==null?"0":"1")))+
+       "#"+TrayPin.Signature();
+   string id=string.Join("|",art);
+   bool reuse=frame==frameSignature;
+   if(!reuse||id!=signature){
+     var before=CaptureMotion();
+     shelf.Dismiss();quick.Dismiss();
+     if(reuse)SyncApplications(art);
+     else{
+        canvas.Children.Clear();tiles.Clear();clocks.Clear();total=pad;
+        canvas.Children.Add(plateLayer);
+        var start=Add(Art(null,side),pitch,"开始",ToggleStart,true);
+        System.Windows.Automation.AutomationProperties.SetName(start.slot,"开始");
+        Bind(start,false);
+        for(int i=0;i<art.Length;i++)AddApplication(Shell.apps[i],art[i]);
+        BuildRight();
      }
-     Divider();
-     BuildRight();
-     baseW=total+pad;Coat();
-     if(IsMouseOver)Animate();
+     frameSignature=frame;signature=id;
+     baseW=total+pad;
+     ApplyScale();
+     BeginMotion(before);
+     lens.PaintDock(baseW,boardH,motion!=null,reuse);
+     if(!reuse)CoatButtons();
+     ink.Refresh();
+     if(IsMouseOver||tiles.Any(t=>t.weight>0))Animate();
    }
    int index=0;
    foreach(var t in tiles)if(t.app!=null){
@@ -245,7 +284,7 @@ public partial class Dock:Window {
       if(candidate)Hide();else Show();
       Shell.Log(candidate?"Dock entered fullscreen mode":"Dock returned from fullscreen mode");
    }
-   if(++ticks%3==1){
+   if(IsVisible&&++ticks%3==1){
 
     foreach(var c in clocks){c.InvalidateVisual();var tile=tiles.Find(t=>t.icon==c);if(tile!=null)tile.slot.ToolTip=DateTime.Now.ToString("M月d日 dddd  HH:mm:ss");}
    }
@@ -272,16 +311,17 @@ public partial class Dock:Window {
        if(Math.Abs(delta)>.00045||Math.Abs(t.velocity)>.025){
          changed=true;t.weight=Math.Max(0,Math.Min(1,w+(delta+v*dt)*fall));t.velocity=(t.velocity-freq*v*dt)*fall;
        }else{t.weight=w;t.velocity=0;}
-       sum+=t.weight*(t.grow?side:12);
+       sum+=t.weight*(t.grow?IconSize:12);
     }
     double gain=Math.Max(0,Math.Min(hoverGrowth,(Width/k-baseW-8)/Math.Max(1,sum)));
     double shift=-sum*gain/2;
     foreach(var t in tiles){
-      double factor=t.weight*gain,extra=factor*(t.grow?side:12);
+      double factor=t.weight*gain,extra=factor*(t.grow?IconSize:12);
       t.offset.X=shift+extra*.5;t.lift.Y=-hoverLift*t.weight;
       t.zoom.ScaleX=t.zoom.ScaleY=1+factor*(t.grow?1:.45);shift+=extra;
     }
-    plate.Width=baseW+sum*gain;Canvas.SetLeft(plate,(Width/k-plate.Width)/2);
+    // Keep layout and the screen-space centre fixed for the whole spring.
+    stretch.ScaleX=1+sum*gain/baseW;
     return changed;
  }
  public void Detail(string path){
@@ -290,7 +330,7 @@ public partial class Dock:Window {
     var vis=new DrawingVisual();
     using(var dc=vis.RenderOpen()){
        var brush=new VisualBrush(canvas){ViewboxUnits=BrushMappingMode.Absolute,
-          Viewbox=new Rect((Width/k-span)/2,104-gap-boardH-6,span,band),Stretch=Stretch.Fill};
+          Viewbox=new Rect((Width/k-span)/2,windowH-gap-boardH-6,span,band),Stretch=Stretch.Fill};
        dc.DrawRectangle(brush,null,new Rect(0,0,span,band));
     }
     var bmp=new RenderTargetBitmap((int)Math.Ceiling(span*4),(int)band*4,384,384,PixelFormats.Pbgra32);

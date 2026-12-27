@@ -14,7 +14,7 @@ using System.Threading.Tasks;
 using Item=LocalStudio.Item;
 using Side=System.Windows.Controls.Dock;
 
-public sealed class Workshop:Window {
+public sealed partial class Workshop:Window {
     const string ink="#192135",muted="#657086",blue="#1164DF",surface="#F2F5FA",white="#FFFFFF";
     readonly TextBox find=Field("",1), title=Field("",1), style=Field("",3), detail=Field("",2);
     readonly TextBlock heading=Text("",20,ink,true),status=Text("",12,muted),total=Text("",12,muted);
@@ -135,7 +135,7 @@ public sealed class Workshop:Window {
         Closing+=delegate{closing=true;idle.Stop();if(job!=null)job.Cancel();Persist(false);};
         KeyDown+=delegate(object o,KeyEventArgs e){if(e.Key==Key.Escape)Close();else if(e.Key==Key.S&&Keyboard.Modifiers==ModifierKeys.Control)Save();};
         LoadDraft(LocalStudio.Draft(),initial);
-        service.Text=LocalGenerator.Ready?"图像服务 · 已配置":"配置图像服务";
+        UpdateServiceLabel();
         Loaded+=delegate{if(activeRow!=null)activeRow.BringIntoView();};
     }
     void Say(string s,bool error=false){status.Text=s;status.ToolTip=s;status.Foreground=B(error?"#B34937":muted);}
@@ -326,32 +326,221 @@ public sealed class Workshop:Window {
         });
     }
     void Configure(){
+        if(job!=null){Say("请在生成完成或停止后切换 API Key。",true);return;}
         ConfigureFor(this);
-        service.Text=LocalGenerator.Ready?"图像服务 · 已配置":"配置图像服务";
+        UpdateServiceLabel();
+    }
+    void UpdateServiceLabel(){
+        service.MaxWidth=226;
+        try{
+            string active=GeneratorDialog.ActiveName(LocalGenerator.GetSettings());
+            service.Text=active==null?"配置图像服务":"图像服务 · "+active;
+        }catch{service.Text="配置图像服务";}
     }
     public static void ConfigureFor(Window owner){
-        var stack=new StackPanel{Margin=new Thickness(24)};
-        var dialog=new Window{Title="本机图像服务",Owner=owner,Icon=owner.Icon,ShowInTaskbar=false,WindowStartupLocation=WindowStartupLocation.CenterOwner,
-            ResizeMode=ResizeMode.NoResize,SizeToContent=SizeToContent.Height,Width=454,Background=Brushes.White,Content=stack,FontFamily=new FontFamily("Microsoft YaHei UI")};
-        stack.Children.Add(Text("OpenAI 图像服务",18,ink,true));
-        var note=Text("生成会将所选应用名称、提示词及勾选的原图发送给 OpenAI，并按接口用量计费。选图、保存和应用主题均在本机完成。",13,muted);note.TextWrapping=TextWrapping.Wrap;Down(stack,note,12);
-        var model=Field(LocalGenerator.Model,1);
-        Down(stack,Text("模型",13,ink,true),18);Down(stack,Edit(model,36,"图像模型名称"),6);
-        var secret=new PasswordBox{Foreground=B(ink),Background=Brushes.Transparent,BorderThickness=new Thickness(0),VerticalContentAlignment=VerticalAlignment.Center};
-        Down(stack,Text(LocalGenerator.Ready?"API 密钥已配置，留空保留":"API 密钥",13,ink,true),15);
-        Down(stack,Edit(secret,36,"仅加密保存到当前 Windows 账户"),6);
-        var note2=Text("仅当前 Windows 账户可用，也支持 OPENAI_API_KEY。",12,muted);Down(stack,note2,8);
-        var actions=new DockPanel();
-        Add(actions,Cmd("保存",delegate{
-            try{LocalGenerator.Configure(model.Text,secret.Password);dialog.Close();}
-            catch(Exception e){note2.Text=e.Message;note2.Foreground=B("#BC413A");}
-        },true),Side.Right);
-        Add(actions,Cmd("取消",dialog.Close),Side.Right);
-        var clear=Cmd("清除本机密钥",delegate{
-            try{LocalGenerator.ClearKey();secret.Clear();note2.Text="已清除本机保存的密钥。";}
-            catch{note2.Text="无法清除本机密钥。";}
-        });clear.HorizontalAlignment=HorizontalAlignment.Left;actions.Children.Add(clear);Down(stack,actions,21);
-        dialog.ShowDialog();secret.Clear();
+        new GeneratorDialog(owner).Show();
+    }
+    // The browser only opens this native dialog. Existing secrets never enter
+    // the editor. Each row owns one blank PasswordBox for its own replacement.
+    sealed partial class GeneratorDialog {
+        sealed class Entry {
+            internal string id;
+            internal bool added,environment;
+            internal TextBox name;
+            internal PasswordBox secret;
+            internal RadioButton use;
+            internal Border card;
+            internal string Name {get{return environment?"OPENAI_API_KEY":name.Text.Trim();}}
+        }
+        readonly LocalGenerator.GeneratorSettings settings=LocalGenerator.GetSettings();
+        readonly List<Entry> entries=new List<Entry>();
+        readonly Window dialog;
+        readonly TextBox model;
+        readonly StackPanel keys=new StackPanel();
+        readonly TextBlock empty=Text("尚未配置密钥。点击「添加密钥」开始设置。",13,muted);
+        readonly TextBlock pending=Text("",12.5,blue,true);
+        readonly TextBlock problem=Text("",12.5,"#AD3B30");
+        readonly Border create,save;
+        string active;
+        static bool LooksLikeKey(string text){
+            string s=(text??"").TrimStart();
+            return s.StartsWith("sk-",StringComparison.OrdinalIgnoreCase)||s.IndexOf(" sk-",StringComparison.OrdinalIgnoreCase)>=0;
+        }
+        internal static string ActiveName(LocalGenerator.GeneratorSettings config){
+            var selected=config.keys.FirstOrDefault(k=>k.id==config.active);
+            return selected==null?null:selected.environment?"环境变量":LooksLikeKey(selected.name)?"本机密钥":selected.name;
+        }
+        internal GeneratorDialog(Window owner){
+            active=settings.active??"";
+            var body=new DockPanel{Width=644,Height=502,Margin=new Thickness(20)};
+            dialog=new Window{Title="SunnyDock · 图像服务",Owner=owner,Icon=owner.Icon,ShowInTaskbar=false,
+                WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,
+                Width=Math.Min(702,SystemParameters.WorkArea.Width-8),Height=Math.Min(586,SystemParameters.WorkArea.Height-8),
+                Background=B(surface),FontFamily=new FontFamily("Microsoft YaHei UI"),FontSize=13,
+                Content=new Viewbox{Child=body,StretchDirection=StretchDirection.DownOnly}};
+            var header=new DockPanel{Height=33};
+            Add(header,Pic(Settings.Logo,29),Side.Left);
+            string current=ActiveName(settings);
+            var chip=Surface(Text(current==null?"未选择密钥":"当前使用 · "+current,12,blue,true),"#E2EDFF",12);
+            chip.MaxWidth=320;chip.Padding=new Thickness(11,0,11,0);chip.Height=26;
+            Add(header,chip,Side.Right);
+            var title=Text("OpenAI 图像服务",18,ink,true);title.Margin=new Thickness(10,0,0,0);
+            header.Children.Add(title);Add(body,header,Side.Top);
+            var note=Text("生成时会将应用名称、提示词和勾选的原图发送给 OpenAI，按接口用量计费。",12.5,muted);
+            note.Margin=new Thickness(1,8,0,15);Add(body,note,Side.Top);
+            var modelBar=new DockPanel();
+            model=NameField(settings.model,128);
+            var caption=Text("图像模型",13,ink,true);caption.Width=84;Add(modelBar,caption,Side.Left);
+            var shared=Text("所有密钥共用",12,muted);shared.Margin=new Thickness(14,0,1,0);Add(modelBar,shared,Side.Right);
+            modelBar.Children.Add(Edit(model,36,"图像模型名称，留空恢复默认"));
+            Add(body,Surface(modelBar,white,13,12),Side.Top);
+
+            var toolbar=new DockPanel{Margin=new Thickness(1,13,0,7)};
+            create=Cmd("＋ 添加密钥",NewEntry);
+            create.Height=31;Add(toolbar,create,Side.Right);
+            toolbar.Children.Add(Text("API 密钥",15,ink,true));Add(body,toolbar,Side.Top);
+            var footer=new StackPanel();
+            var privacy=Text("本机密钥加密保存，仅当前 Windows 账户可用。留空保留原密钥，输入新密钥可替换。",12,muted);
+            privacy.TextWrapping=TextWrapping.Wrap;Down(footer,privacy,10);
+            problem.TextWrapping=TextWrapping.Wrap;problem.Visibility=Visibility.Collapsed;Down(footer,problem,6);
+            var actions=new DockPanel();
+            save=Cmd("保存并应用",SaveChanges,true);Add(actions,save,Side.Right);
+            Add(actions,Cmd("取消",dialog.Close),Side.Right);actions.Children.Add(pending);
+            Down(footer,actions,15);Add(body,footer,Side.Bottom);
+
+            var table=new DockPanel();
+            var headings=Columns(Text("使用",12,muted),Text("名称",12,muted),Text("密钥",12,muted),Text("",12));
+            headings.Height=25;Add(table,headings,Side.Top);
+            var panel=new Grid();
+            panel.Children.Add(new ScrollViewer{Content=keys,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled});
+            empty.HorizontalAlignment=HorizontalAlignment.Center;panel.Children.Add(empty);
+            table.Children.Add(panel);body.Children.Add(Surface(table,white,14,10));
+            foreach(var key in settings.keys)AddEntry(key.id,key.name,key.environment,false);
+            Refresh();
+            if(!String.IsNullOrEmpty(settings.error)){
+                table.IsEnabled=model.IsEnabled=create.IsEnabled=save.IsEnabled=false;
+                create.Opacity=save.Opacity=.45;Warn(settings.error);
+            }
+            dialog.PreviewKeyDown+=delegate(object sender,KeyEventArgs e){
+                if(e.Key==Key.Escape){e.Handled=true;dialog.Close();}
+                else if(e.Key==Key.S&&Keyboard.Modifiers==ModifierKeys.Control){e.Handled=true;if(save.IsEnabled)SaveChanges();}
+            };
+        }
+        internal void Show(){
+            try{dialog.ShowDialog();}
+            finally{foreach(var entry in entries)if(entry.secret!=null)entry.secret.Clear();}
+        }
+        static Grid Columns(FrameworkElement use,FrameworkElement name,FrameworkElement secret,FrameworkElement remove){
+            var row=new Grid();
+            foreach(int w in new[]{50,198,0,44})row.ColumnDefinitions.Add(new ColumnDefinition{
+                Width=w==0?new GridLength(1,GridUnitType.Star):new GridLength(w)});
+            use.HorizontalAlignment=HorizontalAlignment.Center;name.Margin=new Thickness(0,0,10,0);
+            foreach(var cell in new[]{use,name,secret,remove}){Grid.SetColumn(cell,row.Children.Count);row.Children.Add(cell);}
+            return row;
+        }
+        TextBox NameField(string initial,int limit){
+            var field=Field(LooksLikeKey(initial)?"":(initial??""),1);
+            field.MaxLength=limit;field.AllowDrop=false;
+            DataObject.AddPastingHandler(field,delegate(object s,DataObjectPastingEventArgs e){
+                if(LooksLikeKey(e.DataObject.GetData(DataFormats.UnicodeText) as string)){
+                    e.CancelCommand();Warn("请将 API 密钥粘贴到对应行的密钥框中。");
+                }
+            });
+            field.PreviewTextInput+=delegate(object s,TextCompositionEventArgs e){
+                if(LooksLikeKey(field.Text.Remove(field.SelectionStart,field.SelectionLength).Insert(field.SelectionStart,e.Text))){
+                    e.Handled=true;Warn("请在密钥框中输入 API 密钥。");
+                }
+            };
+            return field;
+        }
+        Entry AddEntry(string id,string name,bool environment,bool added){
+            var entry=new Entry{id=id,environment=environment,added=added};
+            entry.use=new RadioButton{GroupName="ImageService",IsChecked=id==active,Cursor=Cursors.Hand,
+                VerticalAlignment=VerticalAlignment.Center,Padding=new Thickness(0),ToolTip="保存后使用此密钥"};
+            entry.use.Checked+=delegate{active=entry.id;Refresh();};
+            FrameworkElement label,value,remove;
+            if(environment){
+                label=Text("OPENAI_API_KEY",12.5,ink,true);
+                value=Text("来自环境变量，只能选择使用",12,muted);
+                remove=Skin.Mark("\uE72E",13,muted);
+            }else{
+                entry.name=NameField(name,40);entry.name.TextChanged+=delegate{RefreshName(entry);};
+                label=Edit(entry.name,35,"密钥名称");
+                entry.secret=new PasswordBox{MaxLength=4097,Background=Brushes.Transparent,Foreground=B(ink),
+                    BorderThickness=new Thickness(0),VerticalContentAlignment=VerticalAlignment.Center,AllowDrop=false};
+                var field=new Grid();
+                field.Children.Add(Edit(entry.secret,35,added?"输入新的 API 密钥":"替换密钥，留空保留原值"));
+                var hint=Text(added?"粘贴 API 密钥":"已保存，输入新密钥替换",12,"#77859B");
+                hint.IsHitTestVisible=false;hint.Margin=new Thickness(12,0,6,0);field.Children.Add(hint);
+                entry.secret.PasswordChanged+=delegate{
+                    using(var copy=entry.secret.SecurePassword)hint.Visibility=copy.Length==0?Visibility.Visible:Visibility.Collapsed;
+                };
+                value=field;
+                var trash=Skin.Hit(Skin.Mark("\uE74D",14,"#B74842"),delegate{RemoveEntry(entry);},"#00FFFFFF","#FFE4E2",8);
+                trash.Width=trash.Height=31;trash.HorizontalAlignment=HorizontalAlignment.Center;
+                trash.ToolTip="删除此密钥";AutomationProperties.SetName(trash,"删除密钥");remove=trash;
+            }
+            entry.card=Surface(Columns(entry.use,label,value,remove),white,10);
+            entry.card.Height=49;entry.card.Margin=new Thickness(0,2,0,2);
+            entries.Add(entry);keys.Children.Add(entry.card);
+            return entry;
+        }
+        void NewEntry(){
+            int n=1;
+            while(entries.Any(k=>k.Name=="密钥 "+n))n++;
+            var entry=AddEntry(Guid.NewGuid().ToString("N"),"密钥 "+n,false,true);
+            if(entries.Count==1)entry.use.IsChecked=true;
+            Refresh();keys.UpdateLayout();entry.card.BringIntoView();entry.name.Focus();entry.name.SelectAll();
+        }
+        void RemoveEntry(Entry entry){
+            string label=entry.Name.Length==0||LooksLikeKey(entry.Name)?"此密钥":"密钥「"+entry.Name+"」";
+            string message=entry.added?"移除尚未保存的"+label+"？":"删除"+label+"？保存并应用后将从本机移除，无法恢复。";
+            if(active==entry.id)message+="\n如需继续生成，请选择另一把密钥。";
+            if(MessageBox.Show(dialog,message,"删除密钥",MessageBoxButton.YesNo,MessageBoxImage.Warning,
+                MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+            entry.secret.Clear();entries.Remove(entry);keys.Children.Remove(entry.card);
+            if(active==entry.id)active="";
+            Refresh();
+        }
+        void RefreshName(Entry entry){
+            string label=LooksLikeKey(entry.Name)||entry.Name.Length==0?"未命名":entry.Name;
+            AutomationProperties.SetName(entry.use,"使用密钥 "+label);
+            if(active==entry.id)pending.Text="保存后使用 · "+label;
+        }
+        void Refresh(){
+            empty.Visibility=entries.Count==0?Visibility.Visible:Visibility.Collapsed;
+            create.IsEnabled=entries.Count(k=>!k.environment)<LocalGenerator.MaxKeys;create.Opacity=create.IsEnabled?1:.45;
+            pending.Text="保存后暂不使用图像服务";
+            foreach(var entry in entries){
+                entry.card.Background=B(entry.id==active?"#E6F0FF":white);
+                RefreshName(entry);
+            }
+        }
+        void Warn(string message,Control field=null){
+            problem.Text=message;problem.Visibility=Visibility.Visible;
+            if(field!=null){field.BringIntoView();field.Focus();}
+        }
+        void SaveChanges(){
+            var edits=new List<LocalGenerator.KeyEdit>();
+            try{
+                var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase){"OPENAI_API_KEY"};
+                foreach(var entry in entries.Where(e=>!e.environment)){
+                    if(entry.Name.Length==0||LooksLikeKey(entry.Name)){Warn("请为密钥填写有效的名称。",entry.name);return;}
+                    if(!names.Add(entry.Name)){Warn("密钥名称不能重复，也不能使用 OPENAI_API_KEY。",entry.name);return;}
+                    var edit=new LocalGenerator.KeyEdit{id=entry.id,name=entry.Name,key=entry.secret.Password};
+                    edits.Add(edit);
+                    if(edit.key.Length>4096){Warn("密钥过长，请检查输入。",entry.secret);return;}
+                    if((entry.added||edit.key.Length!=0)&&String.IsNullOrWhiteSpace(edit.key)){
+                        Warn("请填写新密钥，或移除不需要的条目。",entry.secret);return;
+                    }
+                }
+                try{LocalGenerator.SaveSettings(model.Text,active,edits.ToArray(),settings.version);}
+                catch(InvalidOperationException e){Warn(e.Message);return;}
+            }catch{Warn("未能保存图像服务设置，请重试。");return;}
+            finally{foreach(var edit in edits)edit.key=null;}
+            dialog.Close();
+        }
     }
     async void Generate(){
         if(job!=null){job.Cancel();return;}

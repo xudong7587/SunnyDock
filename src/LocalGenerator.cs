@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -38,65 +40,145 @@ public static class LocalGenerator
         foreach(char c in value)if(c<'!'||c>'~')return false;
         return true;
     }
-    static string ReadKey()
-    {
-        try {
-            if(File.Exists(KeyPath) && new FileInfo(KeyPath).Length<=16384){
-                byte[] raw=ProtectedData.Unprotect(File.ReadAllBytes(KeyPath),null,DataProtectionScope.CurrentUser);
-                try {string key=Utf8.GetString(raw);if(ValidKey(key))return key;}
-                finally {Array.Clear(raw,0,raw.Length);}
-            }
-        }catch{}
-        string env=(Environment.GetEnvironmentVariable("OPENAI_API_KEY")??"").Trim();
-        return ValidKey(env)?env:null;
+    internal const int MaxKeys=64;
+    const string EnvironmentName="OPENAI_API_KEY", EnvironmentId="env";
+    // Legacy plaintext was a printable ASCII token. A NUL and version tag
+    // unambiguously identify the new payload *inside* the DPAPI envelope.
+    const string Header="\0SunnyDock.Keys.v2\n";
+    const string Unreadable="无法读取本机图像服务设置，请确认当前 Windows 账户及配置文件。未切换其他密钥。";
+    internal sealed class KeyInfo {
+        public string id,name;
+        public bool environment;
     }
-    public static bool Ready {get{lock(gate)return ReadKey()!=null;}}
-    public static string Model {
-        get {
-            lock(gate){
-                try {
-                    if(File.Exists(ModelPath)&&new FileInfo(ModelPath).Length<=512){
-                        string value=File.ReadAllText(ModelPath,Utf8).Trim();
-                        if(value.Length>0)return value;
-                    }
-                }catch{}
-                return DefaultModel;
-            }
-        }
+    internal sealed class GeneratorSettings {
+        public string model=DefaultModel,active="",version="",error="";
+        public KeyInfo[] keys=new KeyInfo[0];
     }
-    static void Save(string path,byte[] data)
-    {
-        string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-        try {
-            File.WriteAllBytes(temp,data);
-            if(File.Exists(path))File.Replace(temp,path,null);else File.Move(temp,path);
-        } finally {if(File.Exists(temp))File.Delete(temp);}
+    internal sealed class KeyEdit {
+        public string id,name,key;
     }
-    public static void Configure(string model,string key)
-    {
-        model=String.IsNullOrWhiteSpace(model)?DefaultModel:model.Trim();
-        key=(key??"").Trim();
-        if(model.Length>128||model.StartsWith("sk-",StringComparison.OrdinalIgnoreCase)||
-           model.IndexOfAny(new[]{'\n','\r','\t',' '})>=0)
+    sealed class Vault {
+        public string model,active,version;
+        public KeyEdit[] keys;
+    }
+    // Isolated test profiles must never inherit the caller's real API key.
+    internal static string TestEnvironment {get;set;}
+    static string EnvironmentKey(){
+        string value=Shell.StudioTesting?TestEnvironment:Environment.GetEnvironmentVariable(EnvironmentName);
+        value=(value??"").Trim();
+        return ValidKey(value)?value:null;
+    }
+    static void Validate(Vault v){
+        if(String.IsNullOrWhiteSpace(v.model)||v.model.Length>128||v.model.StartsWith("sk-",StringComparison.OrdinalIgnoreCase)||
+            v.model.Any(c=>Char.IsWhiteSpace(c)||Char.IsControl(c)))
             throw new InvalidOperationException("请检查图像模型名称。");
-        if(key.Length!=0&&!ValidKey(key))throw new InvalidOperationException("请检查 API 密钥，不能含空格或换行。");
+        if(v.keys==null||v.keys.Length>MaxKeys)
+            throw new InvalidOperationException("最多保存 "+MaxKeys+" 个本地 API 密钥。");
+        var ids=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase){EnvironmentName};
+        foreach(var entry in v.keys){
+            Guid id;
+            if(entry==null||!Guid.TryParseExact(entry.id,"N",out id)||!ids.Add(entry.id))
+                throw new InvalidOperationException("密钥标识无效，请重新打开图像服务设置。");
+            if(String.IsNullOrWhiteSpace(entry.name)||entry.name.Length>40||entry.name.Any(Char.IsControl)||
+                entry.name.StartsWith("sk-",StringComparison.OrdinalIgnoreCase)||entry.name.IndexOf(" sk-",StringComparison.OrdinalIgnoreCase)>=0)
+                throw new InvalidOperationException("请输入 1 至 40 字的名称，请勿把 API 密钥填入名称。");
+            if(!names.Add(entry.name))throw new InvalidOperationException("密钥名称已被使用，请更换名称。");
+            if(!ValidKey(entry.key))throw new InvalidOperationException("请检查 API 密钥，不能含空格或换行。");
+        }
+        if(v.active!=""&&v.active!=EnvironmentId&&!v.keys.Any(k=>k.id==v.active))
+            throw new InvalidOperationException("请选择有效的 API 密钥，或取消选择。");
+    }
+    static byte[] ReadProtected(){
+        try{
+            using(var file=File.OpenRead(KeyPath))
+            using(var reader=new BinaryReader(file)){
+                if(file.Length<1||file.Length>2*1024*1024)throw new InvalidDataException();
+                return reader.ReadBytes((int)file.Length);
+            }
+        }catch(FileNotFoundException){return null;}
+        catch(DirectoryNotFoundException){return null;}
+    }
+    static Vault Load(string env){
+        try{
+            byte[] encrypted=ReadProtected();
+            string text=null;
+            if(encrypted!=null){
+                var raw=ProtectedData.Unprotect(encrypted,null,DataProtectionScope.CurrentUser);
+                try{text=Utf8.GetString(raw);}
+                finally{Array.Clear(raw,0,raw.Length);}
+            }
+            Vault v;
+            if(text!=null&&text.StartsWith(Header,StringComparison.Ordinal)){
+                v=new JavaScriptSerializer().Deserialize<Vault>(text.Substring(Header.Length));
+                Guid version;
+                if(!Guid.TryParseExact(v.version,"N",out version))throw new InvalidDataException();
+            }else{
+                // Only a missing profile inherits the environment. Never fall
+                // back on a damaged file, an empty selection or a deleted key.
+                if(text!=null&&!ValidKey(text))throw new InvalidDataException();
+                string model=File.Exists(ModelPath)&&new FileInfo(ModelPath).Length<=512?
+                    File.ReadAllText(ModelPath,Utf8).Trim():"";
+                const string legacyId="00000000000000000000000000000001";
+                v=new Vault{model=model.Length>0?model:DefaultModel,version=text==null?"new":"legacy",
+                    active=text!=null?legacyId:env!=null?EnvironmentId:"",
+                    keys=text==null?new KeyEdit[0]:new[]{new KeyEdit{id=legacyId,name="默认密钥",key=text}}};
+            }
+            Validate(v);return v;
+        }catch{throw new InvalidOperationException(Unreadable);}
+    }
+    static string Selected(Vault v,string env){
+        if(v.active==EnvironmentId)return env;
+        foreach(var entry in v.keys)if(v.active==entry.id)return entry.key;
+        return null;
+    }
+    static GeneratorSettings Describe(Vault v,string env){
+        var keys=v.keys.Select(k=>new KeyInfo{id=k.id,name=k.name}).ToList();
+        if(env!=null)keys.Add(new KeyInfo{id=EnvironmentId,name=EnvironmentName,environment=true});
+        return new GeneratorSettings{model=v.model,version=v.version,keys=keys.ToArray(),
+            active=Selected(v,env)==null?"":v.active};
+    }
+    internal static GeneratorSettings GetSettings(){
         lock(gate){
-            try {
-                Directory.CreateDirectory(Shell.Dir);
-                if(key.Length>0){
-                    byte[] raw=Utf8.GetBytes(key);
-                    try {Save(KeyPath,ProtectedData.Protect(raw,null,DataProtectionScope.CurrentUser));}
-                    finally {Array.Clear(raw,0,raw.Length);}
-                }
-                Save(ModelPath,Utf8.GetBytes(model));
-            }catch{throw new InvalidOperationException("无法保存生成设置，请检查当前 Windows 用户的本地存储权限。");}
+            try{var env=EnvironmentKey();return Describe(Load(env),env);}
+            catch{return new GeneratorSettings{error=Unreadable};}
         }
     }
-    public static void ClearKey()
-    {
+    public static bool Ready {get{return GetSettings().active.Length>0;}}
+    public static string Model {get{return GetSettings().model;}}
+    static void Save(Vault v){
+        string temp=KeyPath+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try{
+            Directory.CreateDirectory(Shell.Dir);
+            var raw=Utf8.GetBytes(Header+new JavaScriptSerializer().Serialize(v));
+            try{File.WriteAllBytes(temp,ProtectedData.Protect(raw,null,DataProtectionScope.CurrentUser));}
+            finally{Array.Clear(raw,0,raw.Length);}
+            if(File.Exists(KeyPath))File.Replace(temp,KeyPath,null);else File.Move(temp,KeyPath);
+        }finally{if(File.Exists(temp))File.Delete(temp);}
+    }
+    internal static GeneratorSettings SaveSettings(string model,string active,KeyEdit[] entries,string version=null){
         lock(gate){
-            try {if(File.Exists(KeyPath))File.Delete(KeyPath);}
-            catch{throw new InvalidOperationException("无法清除本机保存的 API 密钥。");}
+            string env=EnvironmentKey();
+            var old=Load(env);
+            if(version!=null&&old.version!=version)
+                throw new InvalidOperationException("图像服务设置已更改，请重新打开后再保存。");
+            if(active==EnvironmentId&&env==null)
+                throw new InvalidOperationException("环境变量未配置，请重新选择 API 密钥。");
+            if(entries==null||entries.Length>MaxKeys)
+                throw new InvalidOperationException("最多保存 "+MaxKeys+" 个本地 API 密钥。");
+            var next=new Vault{model=String.IsNullOrWhiteSpace(model)?DefaultModel:model.Trim(),
+                active=active??"",version=Guid.NewGuid().ToString("N"),keys=new KeyEdit[entries.Length]};
+            for(int i=0;i<entries.Length;i++){
+                var edit=entries[i];
+                if(edit==null)throw new InvalidOperationException("请检查密钥列表。");
+                var existing=old.keys.FirstOrDefault(k=>k.id==edit.id);
+                string key=String.IsNullOrEmpty(edit.key)&&existing!=null?existing.key:(edit.key??"").Trim();
+                next.keys[i]=new KeyEdit{id=edit.id,name=(edit.name??"").Trim(),key=key};
+            }
+            Validate(next);
+            try{Save(next);}
+            catch{throw new InvalidOperationException("无法保存图像服务设置，请检查当前 Windows 账户的本地存储权限。");}
+            return Describe(next,env);
         }
     }
 
@@ -105,8 +187,14 @@ public static class LocalGenerator
     {
         cancel.ThrowIfCancellationRequested();
         string model,key;
-        lock(gate){model=Model;key=ReadKey();}
+        lock(gate){
+            var env=EnvironmentKey();
+            var v=Load(env);
+            model=v.model;
+            key=Selected(v,env);
+        }
         if(key==null)throw new InvalidOperationException("请先在本机配置 OpenAI API 密钥。");
+        if(Shell.StudioTesting)throw new InvalidOperationException("离线测试禁止调用生成服务。");
         string prompt="为 Windows 的 SunnyDock 绘制精细图标，按 40 像素显示校准轮廓。在小尺寸下保持识别度，统一光源、连续圆角和光学重心。"+
             "在横向 3:1 画布上等分三个正方形，每格一个独立完整的图标。主体居中，每格四周至少留出边长的 1/15 作为安全边距。"+
             "分界线处留白，无文字编号或分隔线。背景完全透明。为同一应用设计三款有区别的图标，三款均保留原有识别特征。"+

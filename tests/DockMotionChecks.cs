@@ -1,0 +1,115 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Threading;
+
+public partial class Dock {
+    internal async Task VerifyDockMotion(){
+        if(!Shell.StudioTesting||Shell.views.Count!=0||Opacity!=0)throw new InvalidOperationException();
+        if(!SystemParameters.ClientAreaAnimation)return;
+        var original=Shell.apps;
+        var prefs=Looks.data;
+        var middle=new DockApp{Key="fixture-middle.exe",Name="Middle",Icon=Settings.Logo};
+        middle.Windows.Add(new IntPtr(1234));
+        var apps=new List<DockApp>{
+            new DockApp{Key="fixture-left.exe",Name="Left",Icon=Settings.Logo,Pinned=true},
+            middle,
+            new DockApp{Key="fixture-right.exe",Name="Right",Icon=Settings.Logo,Pinned=true}
+        };
+        // A centred Dock changes HWND width as icons leave. Compare centres
+        // relative to the screen midpoint, not the HWND's moving left edge.
+        Func<DockApp,Tile> find=app=>tiles.Single(t=>t.app==app);
+        Func<Tile,Point> center=t=>t.slot.TransformToAncestor(canvas).Transform(new Point(t.pitch/2,boardH/2));
+        Func<Tile,double> x=t=>center(t).X*k-Width/2;
+        Func<double> span=()=>plate.Width*k*plateLayer.RenderTransform.Value.M11;
+        Func<bool> settled=()=>canvas.Children.Count==tiles.Count+1&&plateLayer.RenderTransform==stretch&&
+            tiles.All(t=>t.slot.RenderTransform==t.offset);
+        Func<Task> wait=async delegate{
+            var timer=Stopwatch.StartNew();
+            while(!settled()&&timer.ElapsedMilliseconds<2000)await Task.Delay(12);
+            await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            UpdateLayout();
+            DockChecks.Check(settled(),"Dock motion left temporary layers or transforms");
+        };
+        try{
+            Looks.data=new Looks{scale=90,iconSize=32,spacing=8};
+            Looks.InitStartGlass();Looks.data.InitWidgets();
+            Shell.apps=apps;Populate();UpdateLayout();await wait();
+            var leaving=find(middle);
+            var keep=tiles.Where(t=>t!=leaving).ToArray();
+            double initialY=center(leaving).Y,initialWidth=span(),initialPitch=leaving.pitch*k;
+            double initialLeft=x(find(apps[0])),initialRight=x(find(apps[2]));
+            apps.RemoveAt(1);Populate();UpdateLayout();
+            var left=find(apps[0]);var right=find(apps[1]);
+            DockChecks.Check(keep.SequenceEqual(tiles),"reuse existing glyphs and widgets during removal");
+            DockChecks.Check(canvas.Children.Contains(leaving.slot)&&!leaving.slot.IsHitTestVisible&&
+                tiles.All(t=>t.app!=middle),"departing tile must be display-only");
+            DockChecks.Check(plateLayer.RenderTransform is TransformGroup&&Math.Abs(span()-initialWidth)<2&&
+                Math.Abs(x(left)-initialLeft)<2&&Math.Abs(x(right)-initialRight)<2,
+                "Dock and neighbours jumped on removal");
+            var clock=Stopwatch.StartNew();
+            bool simultaneous=false;
+            while(canvas.Children.Contains(leaving.slot)&&clock.ElapsedMilliseconds<2000){
+                if(center(leaving).Y>initialY+.2&&leaving.slot.RenderTransform.Value.M11<.995&&
+                   x(left)>initialLeft+.1&&x(right)<initialRight-.1&&span()<initialWidth-.2){
+                    simultaneous=true;break;
+                }
+                await Task.Delay(8);
+            }
+            DockChecks.Check(simultaneous,"exit must shrink and descend while both neighbours and the plate move");
+            while(clock.ElapsedMilliseconds<365)await Task.Delay(8);
+            double atHalf=leaving.slot.RenderTransform.Value.M11;
+            DockChecks.Check(canvas.Children.Contains(leaving.slot)&&leaving.slot.Opacity>.88&&
+                atHalf>.38&&atHalf<.85&&center(leaving).Y>initialY+5&&center(leaving).Y<initialY+boardH*.45,
+                "departing icon must stay legible through most of the motion");
+            await wait();
+            DockChecks.Check(clock.ElapsedMilliseconds>=550&&clock.ElapsedMilliseconds<830,"complete removal near 600 ms");
+            Console.WriteLine("Dock exit {0} ms, icon scale after 365 ms {1:P0}",clock.ElapsedMilliseconds,atHalf);
+            DockChecks.Check(!canvas.Children.Contains(leaving.slot)&&Math.Abs(span()-initialWidth+initialPitch)<1&&
+                Math.Abs(x(left)-initialLeft-initialPitch/2)<1&&Math.Abs(x(right)-initialRight+initialPitch/2)<1,
+                "remaining apps must meet in the released space");
+
+            clock.Restart();
+            apps.Insert(1,middle);Populate();UpdateLayout();
+            var entering=find(middle);
+            DockChecks.Check(keep.SequenceEqual(tiles.Where(t=>t!=entering)),"reuse existing glyphs and widgets during insertion");
+            DockChecks.Check(center(entering).Y>initialY&&entering.slot.RenderTransform.Value.M11<1,
+                "new icon should rise into its slot");
+            var built=clock.ElapsedMilliseconds;
+            await Task.Delay(100);
+            Console.WriteLine("Dock insert layout {0} ms, icon at {1} ms: {2:P0} scale, {3:P0} opacity",
+                built,clock.ElapsedMilliseconds,entering.slot.RenderTransform.Value.M11,entering.slot.Opacity);
+            DockChecks.Check(entering.slot.Opacity>.45&&entering.slot.RenderTransform.Value.M11>.48&&
+                center(entering).Y<initialY+boardH*.4,"new icon visible early in the entrance");
+            await wait();
+            DockChecks.Check(Math.Abs(center(entering).Y-initialY)<.5&&Math.Abs(span()-initialWidth)<1,
+                "reinserted icon and plate should settle at original bounds");
+
+            apps.RemoveAt(1);Populate();UpdateLayout();
+            await Task.Delay(45);
+            apps.Insert(1,middle);Populate();UpdateLayout();
+            await wait();
+            await Task.Delay(340);
+            DockChecks.Check(settled()&&tiles.Count(t=>t.app==middle)==1&&find(middle).slot.Opacity==1&&
+                find(middle).slot.IsHitTestVisible&&canvas.Children.Contains(find(middle).slot),
+                "stale completion after rapid remove and reinsert");
+            apps.RemoveAt(1);
+            var arriving=new DockApp{Key="another.exe",Name="Incoming",Icon=Settings.Logo};
+            apps.Add(arriving);Populate();UpdateLayout();
+            await Task.Delay(145);
+            var newcomer=find(arriving);
+            DockChecks.Check(canvas.Children.Contains(find(apps[0]).slot)&&motion!=null&&motion.departing.Count==1&&
+                newcomer.slot.Opacity>.8&&newcomer.slot.RenderTransform.Value.M11>.63,
+                "an overlapping exit must not slow the incoming icon");
+            await wait();
+            Console.WriteLine("PASS Dock shrink, descent, simultaneous reflow, reentry and cleanup");
+        }finally{
+            Shell.apps=original;Looks.data=prefs;
+            Populate();UpdateLayout();
+        }
+    }
+}

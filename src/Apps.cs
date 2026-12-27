@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Windows.Threading;
 using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
 using System.Windows.Interop;
@@ -16,6 +18,7 @@ public class DockApp {
     public bool Pinned,Active;
     public List<IntPtr> Windows=new List<IntPtr>();
     internal string Path;
+    internal StartProgram Program;
     [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32")] static extern bool ShowWindowAsync(IntPtr h,int cmd);
     [DllImport("user32")] static extern bool IsIconic(IntPtr h);
@@ -25,16 +28,18 @@ public class DockApp {
     public string Title(IntPtr h){var b=new StringBuilder(512);GetWindowText(h,b,b.Capacity);return b.ToString();}
     public void Activate(IntPtr h){
         if(!IsWindow(h))return;
+        Dock.ResumeSettings(h);
         if(IsIconic(h)) ShowWindowAsync(h,9);
         SetForegroundWindow(h);
     }
     public void Click(){
         Windows.RemoveAll(h=>!IsWindow(h));
         if(Windows.Count==0)NewInstance();
-        else if(Active && Windows.Count==1 && !IsIconic(Windows[0]))ShowWindowAsync(Windows[0],6);
+        else if(Active && Windows.Count==1 && !IsIconic(Windows[0])&&!Dock.ResumeSettings(Windows[0]))ShowWindowAsync(Windows[0],6);
         else Activate(Windows[Active && Windows.Count>1 ? Windows.Count-1 : 0]);
     }
     public void NewInstance(){
+        if(Program!=null){Program.Launch();return;}
         if(String.Equals(Key,Shell.Exe,StringComparison.OrdinalIgnoreCase)){Dock.Configure();return;}
         try{
             var item=Path.StartsWith(DockApps.Prefix,StringComparison.OrdinalIgnoreCase)
@@ -44,12 +49,15 @@ public class DockApp {
         }catch{if(Windows.Count>0)Activate(Windows[0]);}
     }
     public void TogglePin(){DockApps.Toggle(this);}
-    public void CloseWindows(){foreach(var h in Windows)if(IsWindow(h))PostMessage(h,16,IntPtr.Zero,IntPtr.Zero);}
+    public void CloseWindows(){
+        foreach(var h in Windows)if(IsWindow(h))PostMessage(h,16,IntPtr.Zero,IntPtr.Zero);
+        Shell.Later(180,Shell.Refresh);
+    }
 }
 
-public static class DockApps {
+public static partial class DockApps {
     internal const string Prefix=@"shell:AppsFolder\";
-    static readonly string Store=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SunnyDock","pins.json");
+    static readonly string Store=Path.Combine(Shell.Dir,"pins.json");
     static readonly int Own=Process.GetCurrentProcess().Id;
     static List<string> pins;
     static List<string> order=new List<string>();
@@ -100,7 +108,7 @@ public static class DockApps {
     }
     static string Key(string p){
         string target;
-        if(links.TryGetValue(p,out target))return target;
+        lock(links)if(links.TryGetValue(p,out target))return target;
         target=p;
         if(p.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase)){
             object shell=null,shortcut=null;
@@ -114,7 +122,7 @@ public static class DockApps {
                 if(shell!=null)Marshal.ReleaseComObject(shell);
             }
         }
-        return links[p]=target.ToLowerInvariant();
+        lock(links)return links[p]=target.ToLowerInvariant();
     }
     static string Label(string path){
         if(names.ContainsKey(path))return names[path];
@@ -136,17 +144,24 @@ public static class DockApps {
         foreach(var link in new[]{"Microsoft Edge.lnk","微信.lnk"})if(File.Exists(Path.Combine(bar,link)))pins.Add(Path.Combine(bar,link));
         Save();
     }
-    static void Save(){
-        try{Directory.CreateDirectory(Path.GetDirectoryName(Store));File.WriteAllText(Store,new JavaScriptSerializer().Serialize(pins));}catch{}
+    static int pinVersion;
+    static bool Save(){
+        try{
+            Directory.CreateDirectory(Path.GetDirectoryName(Store));
+            var temp=Store+".tmp";
+            File.WriteAllText(temp,new JavaScriptSerializer().Serialize(pins));
+            if(File.Exists(Store))File.Replace(temp,Store,null);else File.Move(temp,Store);
+            pinVersion++;
+            return true;
+        }catch(Exception ex){Shell.Log("Dock pins: "+ex.GetType().Name);return false;}
     }
     internal static void Toggle(DockApp a){
         Init();
-        if(pins.RemoveAll(p=>Key(p)==a.Key)==0)pins.Add(a.Path);
-        Save();
+        ChangePin(a.Key,a.Path,!a.Pinned);
     }
     public static void PinFile(string path){
         Init();
-        if((File.Exists(path)||Directory.Exists(path))&&!pins.Any(p=>Key(p)==Key(path))){pins.Add(path);Save();}
+        if(File.Exists(path)||Directory.Exists(path))ChangePin(PinKey(path),path,true);
     }
     static string ProcessPath(int pid){
         IntPtr handle=OpenProcess(4096,false,pid);
@@ -158,29 +173,104 @@ public static class DockApps {
             return QueryFullProcessImageName(handle,0,b,ref n)?b.ToString():null;
         }finally{CloseHandle(handle);}
     }
+    // Resolve the user's order at dispatch time. A slow scan may have started
+    // before a drop, or added/removed windows while the pointer was captured.
+    static List<DockApp> CurrentOrder(List<DockApp> apps){
+        var preferred=Looks.data.order;
+        if(preferred.Count==0||apps.Count<2)return apps;
+        var byKey=apps.ToDictionary(app=>app.Key);
+        return preferred.Where(k=>k!=null&&byKey.ContainsKey(k)).Select(k=>byKey[k])
+            .Concat(apps).Distinct().ToList();
+    }
     public static void SortApps(List<DockApp> list,int from,int to){
         if(from<0||to<0||from>=list.Count||to>=list.Count||from==to)return;
         var keys=list.Select(a=>a.Key).ToList();
         string key=keys[from];keys.RemoveAt(from);keys.Insert(to,key);
+        RememberOrder(keys);
+    }
+    static void RememberOrder(List<string> keys){
         var current=new HashSet<string>(keys);
         var after=Looks.data.order.Where(s=>!current.Contains(s)).Take(200);
-        Looks.data.order=keys.Concat(after).ToList();Looks.Save();
+        Looks.data.order=keys.Concat(after).ToList();
+        Shell.apps=CurrentOrder(Shell.apps);
+    }
+    // Resolve shortcuts, icons and process metadata on one persistent STA.
+    // Snapshot inputs for the worker and coalesce requests while it is busy.
+    // The UI still receives each completed scan, even under sustained load.
+    static Dispatcher worker;
+    static bool scanning;
+    static Action<List<DockApp>> pending;
+    // Our own window can reserve or release its slot without waiting for
+    // the shell scan. Never remove a pin, a studio or a second window.
+    internal static void SettingsChanged(IntPtr window,bool opening){
+        if(Shell.Quitting||Shell.views.Count==0||window==IntPtr.Zero||LocalStudio.Handle!=IntPtr.Zero)return;
+        string key=Key(Shell.Exe);
+        var current=Shell.apps.FirstOrDefault(a=>a.Key==key);
+        if(opening){
+            if(current!=null)return;
+            var own=new DockApp{Key=key,Path=Shell.Exe,Name="SunnyDock 设置",Icon=Settings.Logo,Active=true};
+            own.Windows.Add(window);
+            Shell.apps=CurrentOrder(Shell.apps.Concat(new[]{own}).ToList());
+        }else{
+            if(current==null||current.Pinned||current.Windows.Count!=1||current.Windows[0]!=window)return;
+            Shell.apps=Shell.apps.Where(a=>a!=current).ToList();
+        }
+        foreach(var view in Shell.views)view.Populate();
+    }
+    public static void Scan(Action<List<DockApp>> apply){
+        if(scanning){pending=apply;return;}
+        Init();
+        var pinned=pins.ToArray();
+        var launchers=menuPrograms;
+        int version=pinVersion;
+        var settings=Dock.ListedSettingsHandle;
+        var studio=LocalStudio.Handle;
+        var ui=Dispatcher.CurrentDispatcher;
+        scanning=true;
+        Action scan=delegate{
+            List<DockApp> result=null;
+            try{result=Read(pinned,settings,studio,launchers);}
+            catch(Exception ex){Shell.Log("Applications: "+ex.Message);}
+            if(!ui.HasShutdownStarted)ui.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
+                scanning=false;
+                var next=pending;pending=null;
+                // A completed background scan must never undo a more recent drop.
+                if(version!=pinVersion||launchers!=menuPrograms||settings!=Dock.ListedSettingsHandle||studio!=LocalStudio.Handle){
+                    Scan(next??apply);return;
+                }
+                if(result!=null)apply(CurrentOrder(result));
+                if(next!=null)Scan(next);
+            }));
+        };
+        if(worker!=null){worker.BeginInvoke(scan);return;}
+        var thread=new Thread(delegate(){
+            worker=Dispatcher.CurrentDispatcher;
+            worker.BeginInvoke(scan);
+            Dispatcher.Run();
+        }){IsBackground=true,Name="SunnyDock.Applications",Priority=ThreadPriority.BelowNormal};
+        ui.ShutdownStarted+=delegate{
+            var loop=worker;
+            if(loop!=null)loop.BeginInvokeShutdown(DispatcherPriority.Send);
+        };
+        thread.SetApartmentState(ApartmentState.STA);thread.Start();
     }
     public static List<DockApp> Get(){
         Init();
+        return CurrentOrder(Read(pins.ToArray(),Dock.SettingsHandle,LocalStudio.Handle,menuPrograms));
+    }
+    static List<DockApp> Read(string[] pinned,IntPtr settings,IntPtr studio,Dictionary<string,StartProgram> launchers){
         var all=new Dictionary<string,DockApp>();
         var sorted=new List<string>();
-        foreach(string path in pins)try{
-            var k=Key(path);if(all.ContainsKey(k))continue;
-            all[k]=new DockApp{Key=k,Path=path,Pinned=true,Name=Label(path),Icon=Image(path)};
+        foreach(string path in pinned)try{
+            var app=PinnedApp(path,launchers);
+            var k=app.Key;if(all.ContainsKey(k))continue;
+            all[k]=app;
             sorted.Add(k);
         }catch{}
         var fg=GetForegroundWindow();
         var added=new List<string>();
         // Include only settings and the local studio from our process. Dock surfaces,
         // preview popups and the watchdog must never become running apps.
-        var settings=Dock.SettingsHandle;
-        var studio=LocalStudio.Handle;
         string ownKey=Key(Shell.Exe);
         DockApp ownApp;
         if(all.TryGetValue(ownKey,out ownApp)||settings!=IntPtr.Zero||studio!=IntPtr.Zero){
@@ -234,6 +324,8 @@ public static class DockApps {
             return true;
         },IntPtr.Zero);
         order=order.Where(k=>added.Contains(k)).Concat(added.Where(k=>!order.Contains(k))).ToList();
-        return Looks.data.order.Where(all.ContainsKey).Concat(sorted).Concat(order).Distinct().Select(k=>all[k]).ToList();
+        var result=sorted.Concat(order).Select(k=>all[k]).ToList();
+        MergeProgramWindows(result);
+        return result;
     }
 }

@@ -32,6 +32,7 @@ public static class StudioApi {
     static readonly Dictionary<string,string> images=new Dictionary<string,string>();
     static readonly Dictionary<string,string[]> sheets=new Dictionary<string,string[]>();
     static readonly Dictionary<string,DockTheme> library=new Dictionary<string,DockTheme>();
+    static Dictionary<string,LocalStudio.TrayOwner> trayOwners=new Dictionary<string,LocalStudio.TrayOwner>();
     static CancellationTokenSource stop=new CancellationTokenSource();
     static string generation=Guid.NewGuid().ToString("N");
     static string Hash(string s){
@@ -75,33 +76,57 @@ public static class StudioApi {
         string key;
         return !String.IsNullOrEmpty(id)&&byKey.TryGetValue(LocalStudio.Canonical(id),out key)?key:null;
     }
+    static long? OwnerId(LocalStudio.TrayOwner owner){
+        return owner==null||owner.AppId==null?(long?)null:Id(owner.AppId);
+    }
     static object Project(DockTheme theme,bool register){
         long id=Id(theme.Name??"");if(register)library[id.ToString()]=theme;
         var icons=new Map();var details=new Map();
-        foreach(var d in theme.Icons.OrderByDescending(x=>GetFile(x.Key)!=null&&LocalStudio.Canonical(x.Key)==x.Key)){
+        foreach(var d in LocalStudio.Matching(theme,true)){
             var key=GetFile(d.Key);if(key==null||details.ContainsKey(key))continue;
             string hash=Asset(d.Asset);if(hash!=null)icons[key]=hash;
             string[] opts=(d.Options??new string[0]).Select(Asset).ToArray();
             details[key]=new{description=d.Description??"",file=Sheet(opts),options=opts};
         }
-        return new{id,name=theme.Name??"",style=theme.Style??"",icons,details,setLayout=1,version=Hash(Json.Serialize(theme))};
+        // The installed-app projection omits artwork from other machines.
+        // Keep those images selectable without adding bogus application IDs.
+        var artwork=register?theme.Icons.Where(d=>d!=null&&LocalStudio.Editable(d.Key)&&!Widgets.IsDynamic(d.Key))
+            .Select(d=>new{name=d.Title??d.Key,asset=Asset(d.Asset),
+                options=(d.Options??new string[0]).Select(Asset).ToArray()}).ToArray():null;
+        var trayMatches=new Map();
+        if(register&&trayOwners.Count>0){
+            var software=LocalStudio.SoftwareDesigns(theme);
+            foreach(var pair in trayOwners){
+                string key;
+                if(!byKey.TryGetValue(pair.Key,out key))continue;
+                var owner=pair.Value;
+                var design=owner.Design(software);
+                if(design==null)continue;
+                string asset=Asset(design.Asset);
+                if(asset!=null)trayMatches[key]=new{asset,name=owner.Name,sourceId=OwnerId(owner),status=owner.Status};
+            }
+        }
+        return new{id,name=theme.Name??"",style=theme.Style??"",basePrompt=theme.LayoutPrompt??"",derivedStyle=theme.Style==LocalStudio.StarterStyle,
+            icons,details,artwork,trayMatches,setLayout=1,version=Hash(Json.Serialize(theme))};
     }
     static string SettingsFile {get{return Path.Combine(root,"editor.json");}}
     static async Task<object> Snapshot(){
         StartCatalog.Snapshot();
-        for(int i=0;i<100&&!StartCatalog.Ready;i++)await Task.Delay(65);
+        if(!Shell.StudioTesting)SunnyStart.Preload();
+        for(int i=0;i<100&&(!StartCatalog.Ready||SunnyStart.LoadingPrograms);i++)await Task.Delay(65);
         var apps=LocalStudio.Inventory();
+        trayOwners=LocalStudio.TrayOwners();
         byId.Clear();byKey.Clear();originals.Clear();library.Clear();
         var rows=new List<object>();
         foreach(var app in apps){
             long id=Id(app.Id);string key=id.ToString();string original=Hash("original:"+app.Id);
             byId[key]=app;byKey[app.Id]=key;originals[original]=key;
-            string assigned;
-            Looks.data.art.TryGetValue(app.Id,out assigned);
-            if(assigned==null&&app.Aliases!=null)foreach(var alias in app.Aliases)if(Looks.data.art.TryGetValue(alias,out assigned))break;
+            string assigned=LocalStudio.AssetFor(app.Id);
             string custom=Asset(assigned);
             var aliases=(app.Names??new string[0]).Where(n=>!String.Equals(n,app.Name,StringComparison.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            rows.Add(new{id,title=app.Name,kind=app.Kind,image=original,master=custom,applied=custom,aliases});
+            LocalStudio.TrayOwner owner;trayOwners.TryGetValue(app.Id,out owner);
+            rows.Add(new{id,title=app.Name,kind=app.Kind,image=original,master=custom,applied=custom,aliases,
+                ownerId=OwnerId(owner),status=owner!=null&&owner.Status});
         }
         var themes=LocalStudio.Themes().Select(t=>Project(t,true)).ToList();
         var draft=Project(LocalStudio.Draft(),false);
@@ -131,16 +156,37 @@ public static class StudioApi {
         string name=Txt(d,"name").Trim(),old=Txt(d,"original");
         if(name.Length==0||name.Length>80)throw new InvalidOperationException("请填写主题名称，最多 80 字。");
         DockTheme previous;library.TryGetValue(old,out previous);
-        var next=new DockTheme{Name=name,Style=Txt(d,"style")};
+        var next=new DockTheme{Name=name,Style=Txt(d,"style"),LayoutPrompt=Txt(d,"basePrompt").Trim()};
+        if(next.LayoutPrompt.Length>2000)throw new InvalidOperationException("构图提示词最多 2000 字。");
+        object flag;
+        bool append=d.TryGetValue("appendOnly",out flag)&&Object.Equals(flag,true);
+        HashSet<string> covered=null;
+        if(append){
+            // A projected theme omits offline items and can expand one portable
+            // key into several visible IDs. Keep the original series intact.
+            var current=LocalStudio.Themes().FirstOrDefault(t=>t.Name==name);
+            if(previous==null||previous.Name!=name||current==null||(current.Style??"")!=next.Style||
+               Hash(Json.Serialize(current))!=Txt(d,"version"))
+                throw new InvalidOperationException("主题已变化，请重新打开补图清单。");
+            previous=current;
+            next.Style=current.Style;
+            next.LayoutPrompt=current.LayoutPrompt;
+            covered=new HashSet<string>(LocalStudio.Matching(current,true)
+                .Where(i=>!String.IsNullOrEmpty(i.Asset)).Select(i=>GetFile(i.Key)));
+        }
         foreach(var pair in (Map)d["rows"]){
             Item target;var row=pair.Value as Map;
             if(!byId.TryGetValue(pair.Key,out target)||row==null||String.IsNullOrEmpty(Txt(row,"image")))continue;
+            if(append&&(covered.Contains(pair.Key)||Widgets.IsDynamic(target.Id)))continue;
             string[] opts; sheets.TryGetValue(Txt(row,"file"),out opts);
             next.Icons.Add(new DockDesign{Key=target.Id,Title=target.Name,Asset=SaveAsset(Txt(row,"image")),
                 Description=Txt(row,"description"),Options=opts==null?new string[0]:opts.Select(SaveAsset).ToArray()});
         }
         if(next.Icons.Count==0)throw new InvalidOperationException("没有可保存的图标。");
-        if(previous!=null)next.Icons.AddRange(previous.Icons.Where(i=>GetFile(i.Key)==null));
+        if(append){
+            var added=new HashSet<string>(next.Icons.Select(i=>i.Key),StringComparer.OrdinalIgnoreCase);
+            next.Icons.InsertRange(0,previous.Icons.Where(i=>i!=null&&!added.Contains(i.Key)));
+        }else if(previous!=null)next.Icons.AddRange(previous.Icons.Where(i=>GetFile(i.Key)==null));
         LocalStudio.SaveSeries(next);
         if(previous!=null&&previous.Name!=name){LocalStudio.Archive(previous);library.Remove(old);}
         return Project(next,true);
@@ -170,6 +216,18 @@ public static class StudioApi {
                 return new{};
             }
             case "save":return SaveTheme(d);
+            case "bindStyle":{
+                DockTheme previous;
+                string style=Txt(d,"style").Trim();
+                if(style.Length==0||style.Length>2000)throw new InvalidOperationException("请填写 1 至 2000 字的提示词。");
+                if(!library.TryGetValue(Txt(d,"theme"),out previous))throw new InvalidOperationException("请重新打开目标主题。");
+                var current=LocalStudio.Themes().FirstOrDefault(t=>t.Name==previous.Name);
+                if(current==null||Hash(Json.Serialize(current))!=Txt(d,"version"))
+                    throw new InvalidOperationException("主题已变化，请重新打开补图清单。");
+                current.Style=style;
+                LocalStudio.SaveSeries(current);
+                return Project(current,true);
+            }
             case "archive":{
                 string id=Txt(d,"theme");LocalStudio.Archive(library[id]);library.Remove(id);return new{};
             }
@@ -189,6 +247,9 @@ public static class StudioApi {
                 old.Cancel();old.Dispose();return new{generationId=generation};
             }
             case "make":{
+                Item target;
+                if(!byId.TryGetValue(Txt(d,"id"),out target)||Widgets.IsDynamic(target.Id))
+                    throw new InvalidOperationException("当前项目不在可生成的图标列表中，请重新选择。");
                 if(Shell.StudioTesting)throw new InvalidOperationException("离线测试禁止调用生成服务。");
                 if(Txt(d,"generation",generation)!=generation)throw new InvalidOperationException("生成已停止。");
                 var mode=Txt(d,"mode");var asset=Txt(d,"asset");var cancel=stop.Token;

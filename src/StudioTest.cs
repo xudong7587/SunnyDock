@@ -37,7 +37,7 @@ internal static class StudioTest
         if(!Shell.StudioTesting||ended||isolatedRoot==null||Shell.Dir!=isolatedRoot)return false;
         if(method=="GET"&&!path.StartsWith("/native/",StringComparison.OrdinalIgnoreCase))return true;
         if(method=="POST"&&(path=="/native/snapshot"||path=="/native/focus"||path=="/native/state"))return true;
-        if(verify&&method=="POST"&&(path=="/native/stage"||path=="/native/save"||
+        if(verify&&method=="POST"&&(path=="/native/stage"||path=="/native/save"||path=="/native/bindStyle"||
             path=="/native/archive"||path=="/native/applyTheme"||path=="/native/make"))return true;
         Error("blocked test request "+method+" "+path);return false;
     }
@@ -90,6 +90,8 @@ internal static class StudioTest
                 sample.Icons.Add(new DockDesign{Key=item.Id,Title=item.Name,Description="",
                     Asset=LocalStudio.Store(LocalStudio.Original(item))});
             }
+            if(sample.Icons.Count>=3)
+                sample.Icons[0].Options=sample.Icons.GetRange(0,3).ConvertAll(icon=>icon.Asset).ToArray();
             if(sample.Icons.Count!=0)LocalStudio.Save(sample,true);
             Log("local fixture icons="+sample.Icons.Count);
             var window=new StudioBrowser("win"){

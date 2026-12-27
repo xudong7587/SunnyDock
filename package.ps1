@@ -1,12 +1,24 @@
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath $PSScriptRoot
+# Ship only artwork selected by the portable default theme. Personal
+# alternatives and unused historical assets are never distribution inputs.
+$index=Get-Content -LiteralPath 'icons\index.json' -Encoding UTF8 -Raw | ConvertFrom-Json
+$artwork=foreach($name in ($index.PSObject.Properties.Value | Sort-Object -Unique)){
+    if($name -notmatch '^sunny-([a-f0-9]{64})\.png$'){throw 'Invalid bundled icon name'}
+    $digest=$Matches[1]
+    $file=Get-Item -LiteralPath (Join-Path 'icons' $name)
+    if((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $digest){throw "Icon hash mismatch: $name"}
+    $file
+}
+if(!$artwork){throw 'No bundled artwork'}
 & .\src\build.ps1
 Set-Location -LiteralPath $PSScriptRoot
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 $payload=Join-Path $PSScriptRoot 'payload.zip'
 $zip=[IO.Compression.ZipArchive]::new([IO.File]::Create($payload),[IO.Compression.ZipArchiveMode]::Create)
 try {
- foreach($file in Get-ChildItem src\SunnyDock.exe,src\webview2\*,icons\*,LICENSE*,README.md,src\studio-web\appearance\*.txt -File){
+ $files=Get-ChildItem src\SunnyDock.exe,src\webview2\*,icons\index.json,icons\LICENSE.txt,LICENSE*,README.md,src\studio-web\appearance\*.txt -File
+ foreach($file in ($files + $artwork)){
     $name=$file.FullName.Substring($PSScriptRoot.Length+1).Replace('\','/') -replace '^src/',''
     [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$file.FullName,$name,[IO.Compression.CompressionLevel]::Fastest)
  }

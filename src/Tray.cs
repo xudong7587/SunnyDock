@@ -4,10 +4,13 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Automation;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using D = System.Drawing;
 using AE = System.Windows.Automation.AutomationElement;
@@ -17,10 +20,28 @@ public class TrayItem
     public string Name;
     public string Key;
     public ImageSource Icon;
-    internal AE Button;
-    internal IntPtr Host;
+    internal BitmapSource PopupImage;
+    internal bool DistinctStatus;
+    internal string Executable;
+    internal string BaseKey {get{return GroupKey(Key);}}
+    internal static string GroupKey(string key){
+        int i=key!=null&&key.StartsWith("tray:",StringComparison.OrdinalIgnoreCase)?key.IndexOf(':',5):-1;
+        return i>5?key.Substring(0,i):key;
+    }
     internal DockTray.Identity Identity;
     internal bool Overflow;
+    // A single tray action normally has the short artwork key. Explorer can
+    // add a second action later, so always persist the full notification ID.
+    // Never persist the owner HWND, which changes on each process launch.
+    internal string PinKey {
+        get {
+            if(Identity.Size==0||String.IsNullOrEmpty(Key))return Key;
+            return BaseKey+":"+(Identity.Guid==Guid.Empty
+                ?Identity.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                :Identity.Guid.ToString("N"));
+        }
+    }
+    internal bool MatchesKey(string key){return Key==key||PinKey==key;}
 
     public void Click(bool right)
     {
@@ -40,6 +61,10 @@ public static class DockTray
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr extra);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
+    static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder path,ref int length);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     static extern IntPtr FindWindowEx(IntPtr parent,IntPtr previous,string cls,string title);
     [StructLayout(LayoutKind.Sequential)]
@@ -47,86 +72,168 @@ public static class DockTray
     [StructLayout(LayoutKind.Sequential)]
     struct Bounds { public int Left, Top, Right, Bottom; }
     [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref Identity id, out Bounds b);
-    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp);
-    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
-    [DllImport("user32.dll",CharSet=CharSet.Unicode)]
-    static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder name,int max);
-
-    // CWUsageReporter uses .NET Framework NotifyIcon.DoubleClick to show
-    // the settings form. Running another copy only produces a mutex warning.
-    static bool CwIcon(Identity id,uint pid)
+    // Only the tray STA owns Explorer's automation objects. The UI receives
+    // plain snapshots, so even an open overflow popup cannot pin old providers.
+    sealed class TrayButton : TrayItem
     {
-        if(id.Owner==IntPtr.Zero||id.Guid!=Guid.Empty||id.Size!=Marshal.SizeOf(typeof(Identity)))return false;
-        uint owner;
-        GetWindowThreadProcessId(id.Owner,out owner);
-        if(owner!=pid)return false;
-        var name=new System.Text.StringBuilder(128);
-        GetClassName(id.Owner,name,name.Capacity);
-        Bounds b;
-        return name.ToString().StartsWith("WindowsForms10.Window.",StringComparison.Ordinal)&&
-               Shell_NotifyIconGetRect(ref id,out b)>=0;
-    }
-    internal static bool NotifyCw(TrayItem item,bool twice)
-    {
-        try
+        internal AE Button;
+        internal IntPtr Host;
+        internal System.Windows.Rect Area=System.Windows.Rect.Empty;
+        internal TrayItem Export()
         {
-            string path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                @"Programs\CWUsageReporter\CWUsageReporter.exe");
-            int session;
-            using(var current=Process.GetCurrentProcess())session=current.SessionId;
-            bool running=false;
-            foreach(var process in Process.GetProcessesByName("CWUsageReporter"))
-            using(process)
-            {
-                if(process.SessionId!=session)continue;
-                running=true;
-                if(!String.Equals(process.MainModule.FileName,path,StringComparison.OrdinalIgnoreCase))continue;
-                uint pid=(uint)process.Id;
-                if(twice){
-                    var form=FindWindow(null,"CW Token 详情采集器");
-                    uint owner;
-                    if(form!=IntPtr.Zero&&GetWindowThreadProcessId(form,out owner)!=0&&owner==pid&&IsWindowVisible(form)){
-                        if(IsIconic(form))Shell.ShowWindowAsync(form,9);
-                        Shell.SetForegroundWindow(form);
-                        return true;
-                    }
-                }
-                var id=item!=null?item.Identity:new Identity();
-                if(!CwIcon(id,pid)){
-                    if(!twice)return false;
-                    // Explorer or CW may have restarted since our tray scan.
-                    // This reporter creates just one WinForms icon (UID 1).
-                    List<IntPtr> windows;
-                    if(!Owners().TryGetValue(process.ProcessName,out windows))return false;
-                    id=new Identity{Size=Marshal.SizeOf(typeof(Identity)),Id=1};
-                    foreach(var h in windows){id.Owner=h;if(CwIcon(id,pid))break;}
-                    if(!CwIcon(id,pid))return false;
-                }
-                const uint WM_TRAYMOUSEMESSAGE=0x800;
-                const int WM_LBUTTONDOWN=0x201,WM_LBUTTONUP=0x202,WM_LBUTTONDBLCLK=0x203;
-                if(!PostMessage(id.Owner,WM_TRAYMOUSEMESSAGE,(IntPtr)id.Id,(IntPtr)(twice?WM_LBUTTONDBLCLK:WM_LBUTTONDOWN)))return false;
-                PostMessage(id.Owner,WM_TRAYMOUSEMESSAGE,(IntPtr)id.Id,(IntPtr)WM_LBUTTONUP);
-                return true;
-            }
-            if(twice&&!running&&File.Exists(path)){
-                using(Process.Start(new ProcessStartInfo(path){UseShellExecute=true,WorkingDirectory=Path.GetDirectoryName(path)})){}
-                return true;
-            }
+            return new TrayItem{Key=Key,Name=Name,Icon=Icon,PopupImage=PopupImage,
+                Executable=Executable,Identity=Identity,Overflow=Overflow,DistinctStatus=DistinctStatus};
         }
-        catch(Exception e){Shell.Log("CW open: "+e.GetType().Name);}
-        return false;
     }
-
     static readonly object Gate = new object();
-    static List<TrayItem> pinned = new List<TrayItem>();
+    static List<TrayButton> pinned = new List<TrayButton>();
     static List<TrayItem> hidden = new List<TrayItem>();
     public static List<TrayItem> Hidden { get { lock (Gate) return new List<TrayItem>(hidden); } }
+    internal static TrayItem FindHidden(string key){
+        lock(Gate)return hidden.Find(t=>t.MatchesKey(key));
+    }
     static AE arrow;
     static IntPtr shell;
 
+    static readonly Lazy<Task<Dispatcher>> worker=new Lazy<Task<Dispatcher>>(StartWorker);
+    static Thread thread;
+    static volatile bool stopping;
+    static Task<Dispatcher> StartWorker()
+    {
+        var app=System.Windows.Application.Current;
+        if(app!=null && app.CheckAccess())app.Exit+=delegate{Stop();};
+        var ready=new TaskCompletionSource<Dispatcher>(TaskCreationOptions.RunContinuationsAsynchronously);
+        thread=new Thread(delegate(){
+            try
+            {
+                var loop=Dispatcher.CurrentDispatcher;
+                ready.SetResult(loop);
+                if(stopping)loop.InvokeShutdown();
+                else Dispatcher.Run();
+            }
+            catch(Exception e)
+            {
+                if(!ready.TrySetException(e))Shell.Log("Tray worker: "+e.Message);
+            }
+            finally
+            {
+                arrow=null;
+                pinned.Clear();
+                pictures.Clear();
+                lock(Gate)hidden.Clear();
+            }
+        }){IsBackground=true,Name="SunnyDock.Tray",Priority=ThreadPriority.BelowNormal};
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return ready.Task;
+    }
+
+    internal static void Stop()
+    {
+        if(stopping)return;
+        stopping=true;
+        if(!worker.IsValueCreated)return;
+        var task=worker.Value;
+        if(task.Status==TaskStatus.RanToCompletion && !task.Result.HasShutdownStarted)
+            task.Result.BeginInvokeShutdown(DispatcherPriority.Send);
+        // Explorer may be unresponsive at logoff. Never wait indefinitely.
+        if(thread!=null && thread!=Thread.CurrentThread)thread.Join(250);
+    }
+
+    sealed class Picture
+    {
+        internal byte[] Data;
+        internal BitmapSource Image,Program,Popup;
+        internal string Recorded,Executable;
+        internal uint Pid;
+        internal bool Queried;
+    }
+    static Dictionary<string,Picture> pictures=new Dictionary<string,Picture>();
+
+    // Explorer can write a known-folder GUID instead of a drive path.
+    // Resolve only a live, validated local owner and never open a UNC target.
+    static string ExecutablePath(string recorded,uint pid){
+        try{
+            if(StartCatalog.Exe(recorded)&&File.Exists(recorded))return Path.GetFullPath(recorded).ToLowerInvariant();
+            var h=OpenProcess(0x1000,false,pid);
+            if(h!=IntPtr.Zero)try{
+                int length=1024;
+                var path=new StringBuilder(length);
+                if(QueryFullProcessImageName(h,0,path,ref length)){
+                    string file=path.ToString();
+                    if(StartCatalog.Exe(file)&&String.Equals(Path.GetFileName(file),Path.GetFileName(recorded),
+                        StringComparison.OrdinalIgnoreCase))return file.ToLowerInvariant();
+                }
+            }finally{CloseHandle(h);}
+        }catch{}
+        return null;
+    }
+    static Picture ReadPicture(string child,string recorded,IntPtr owner,byte[] png,Dictionary<string,Picture> current){
+        uint pid;GetWindowThreadProcessId(owner,out pid);
+        Picture picture;
+        if(!pictures.TryGetValue(child,out picture)||picture.Pid!=pid||picture.Recorded!=recorded){
+            picture=new Picture{Recorded=recorded,Pid=pid,Executable=ExecutablePath(recorded,pid)};
+        }else if(png==null?picture.Data==null:picture.Data!=null&&picture.Data.SequenceEqual(png))return picture;
+        picture.Data=png;
+        var original=picture.Image=Snapshot(png);
+        picture.Popup=null;
+        if(original!=null&&Math.Max(original.PixelWidth,original.PixelHeight)>=64)return picture;
+        if(picture.Executable!=null&&!picture.Queried){
+            // Several tray entries can belong to one process. Cache misses too:
+            // changing unread counts must not trigger new Shell icon requests.
+            var same=current.Values.FirstOrDefault(p=>p.Queried&&p.Executable==picture.Executable)
+                ??pictures.Values.FirstOrDefault(p=>p.Queried&&p.Pid==pid&&p.Executable==picture.Executable);
+            picture.Program=same==null?StartCatalog.Icon(picture.Executable):same.Program;
+            picture.Queried=true;
+        }
+        var large=picture.Program;
+        if(original==null)picture.Image=large;
+        else if(large!=null&&large.PixelWidth>original.PixelWidth&&large.PixelHeight>original.PixelHeight){
+            // Keep status glyphs (mute, sync, warnings) if the program's
+            // high-resolution icon is not the same artwork.
+            var match=CatalogArtwork.Identify(original);
+            if(match!=null&&match.Matches(CatalogArtwork.Identify(large),true))picture.Image=large;
+        }
+        if(original!=null&&picture.Image==original)picture.Popup=ExpandStatus(original);
+        return picture;
+    }
+
+    // Some status symbols exist only at 16 or 20 px. Interpolate the original
+    // premultiplied pixels once, off the UI thread, leaving the catalog artwork
+    // untouched. The two quarter-pixel Catmull-Rom kernels are mirror images.
+    static byte[] DoubleRows(byte[] pixels,int width,int height){
+        var result=new byte[pixels.Length*2];
+        for(int y=0;y<height;y++)for(int x=0;x<width;x++)for(int half=0;half<2;half++){
+            int d=half==0?-1:1,origin=y*width;
+            int a=4*(origin+Math.Max(0,Math.Min(width-1,x-d))),b=4*(origin+x);
+            int c=4*(origin+Math.Max(0,Math.Min(width-1,x+d))),e=4*(origin+Math.Max(0,Math.Min(width-1,x+2*d)));
+            // Transpose for the vertical pass. Clamp RGB to interpolated
+            // alpha to prevent coloured fringes on transparent edges.
+            int dest=4*((2*x+half)*height+y),limit=255;
+            for(int k=3;k>=0;k--){
+                int v=(111*pixels[b+k]+29*pixels[c+k]-9*pixels[a+k]-3*pixels[e+k]+64)>>7;
+                result[dest+k]=(byte)Math.Max(0,Math.Min(limit,v));
+                if(k==3)limit=result[dest+k];
+            }
+        }
+        return result;
+    }
+    static BitmapSource ExpandStatus(BitmapSource icon){
+        int w=icon.PixelWidth,h=icon.PixelHeight;
+        if(Math.Min(w,h)<8||Math.Max(w,h)>=48)return null;
+        var pixels=new byte[4*w*h];
+        icon.CopyPixels(pixels,w*4,0);
+        while(Math.Max(w,h)<48){
+            pixels=DoubleRows(DoubleRows(pixels,w,h),h,2*w);
+            w*=2;h*=2;
+        }
+        var image=BitmapSource.Create(w,h,96,96,PixelFormats.Pbgra32,null,pixels,w*4);
+        image.Freeze();return image;
+    }
+
     // Explorer stores the original, alpha-preserving tray PNG. A registry record
     // alone can outlive an application, so validate each identity with Shell first.
-    static ImageSource Snapshot(byte[] png)
+    static BitmapSource Snapshot(byte[] png)
     {
         if(png==null || png.Length<24 || png.Length>1048576 ||
             png[0]!=137 || png[1]!=80 || png[2]!=78 || png[3]!=71 ||
@@ -206,7 +313,7 @@ public static class DockTray
         switch(exe.ToLowerInvariant())
         {
             case "securityhealthsystray": return "Windows 安全中心";
-            case "cwusagereporter": return "CW";
+            case "cwusagereporter": return "CW Usage Reporter";
             case "weixin": return "微信";
             case "feishu": return "飞书";
             case "explorer": return "Windows 资源管理器";
@@ -214,22 +321,18 @@ public static class DockTray
         }
     }
 
-    static bool Contains(AE button, Bounds b)
+    static bool Contains(System.Windows.Rect rect, Bounds b)
     {
-        try
-        {
-            var rect=button.Current.BoundingRectangle;
-            return !rect.IsEmpty && rect.Contains((b.Left+b.Right)*.5,(b.Top+b.Bottom)*.5);
-        }
-        catch { return false; }
+        return !rect.IsEmpty && rect.Contains((b.Left+b.Right)*.5,(b.Top+b.Bottom)*.5);
     }
 
-    static List<TrayItem> Inventory(List<TrayItem> visible,AE chevron,IntPtr taskbar)
+    static List<TrayItem> Inventory(List<TrayButton> visible,System.Windows.Rect chevron,IntPtr taskbar)
     {
         var result=new List<TrayItem>();
         var owners=Owners();
-        var locations=new Dictionary<TrayItem,Bounds>();
-        var promoted=new HashSet<TrayItem>();
+        var locations=new Dictionary<TrayButton,Bounds>();
+        var promoted=new HashSet<TrayButton>();
+        var current=new Dictionary<string,Picture>();
         using(var settings=Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings",false))
         {
             if(settings==null)return null;
@@ -239,7 +342,8 @@ public static class DockTray
                 using(var key=settings.OpenSubKey(child,false))
                 {
                     if(key==null)continue;
-                    string exe=Path.GetFileNameWithoutExtension(key.GetValue("ExecutablePath") as string);
+                    string recorded=key.GetValue("ExecutablePath") as string;
+                    string exe=Path.GetFileNameWithoutExtension(recorded);
                     List<IntPtr> candidates;
                     if(string.IsNullOrWhiteSpace(exe)||!owners.TryGetValue(exe,out candidates))continue;
                     Identity id; Bounds b;
@@ -252,8 +356,17 @@ public static class DockTray
                         if(!top || promoted.Contains(old))continue;
                         locations.Remove(old);
                     }
-                    var item=new TrayItem {Key="tray:"+exe.ToLowerInvariant(), Name=Label(exe),
-                        Identity=id, Icon=Snapshot(key.GetValue("IconSnapshot") as byte[]),Host=taskbar};
+                    var item=new TrayButton {Key="tray:"+exe.ToLowerInvariant(), Name=Label(exe),
+                        Identity=id,Host=taskbar};
+                    // Explorer can update the icon in place. Reuse only a byte-for-byte
+                    // match and discard records absent from this successful inventory.
+                    var png=key.GetValue("IconSnapshot") as byte[];
+                    var picture=current[child]=ReadPicture(child,recorded,id.Owner!=IntPtr.Zero?id.Owner:candidates[0],
+                        png!=null&&png.Length<=1048576?png:null,current);
+                    item.Icon=picture.Image;
+                    item.PopupImage=picture.Popup;
+                    item.DistinctStatus=picture.Program!=null&&picture.Image!=picture.Program;
+                    item.Executable=picture.Executable;
                     locations.Add(item,b);
                     if(top)promoted.Add(item);
                 }
@@ -266,18 +379,22 @@ public static class DockTray
             var b=pair.Value;
             if(locations.Keys.Count(t=>t.Name==item.Name)>1)
                 item.Key+=":"+(item.Identity.Guid==Guid.Empty ? item.Identity.Id.ToString() : item.Identity.Guid.ToString("N"));
-            var live=visible.FirstOrDefault(t=>t.Button!=null&&Contains(t.Button,b));
+            var live=visible.FirstOrDefault(t=>t.Button!=null&&Contains(t.Area,b));
             if(live!=null)
             {
                 live.Key=item.Key;
                 live.Identity=item.Identity;
+                live.Executable=item.Executable;
+                live.PopupImage=item.PopupImage;
+                live.DistinctStatus=item.DistinctStatus;
                 live.Icon=item.Icon??live.Icon;
                 continue;
             }
-            if(promoted.Contains(item) && (chevron==null || !Contains(chevron,b)))
+            if(promoted.Contains(item) && !Contains(chevron,b))
                 visible.Add(item);
-            else { item.Overflow=true; result.Add(item); }
+            else { item.Overflow=true; result.Add(item.Export()); }
         }
+        pictures=current;
         return result;
     }
 
@@ -330,26 +447,56 @@ public static class DockTray
         finally { if (dpi!=IntPtr.Zero) SetThreadDpiAwarenessContext(dpi); }
     }
 
+    internal static async Task<List<TrayItem>> GetAsync(bool overflow)
+    {
+        var loop=await worker.Value.ConfigureAwait(false);
+        return await loop.InvokeAsync<List<TrayItem>>(delegate{
+            return Scan(overflow).Select(t=>t.Export()).ToList();
+        },DispatcherPriority.Background).Task.ConfigureAwait(false);
+    }
+
+    // Only the offline /preview path waits for the result synchronously.
     public static List<TrayItem> Get(bool overflow)
+    {
+        return GetAsync(overflow).GetAwaiter().GetResult();
+    }
+
+    static List<TrayButton> Scan(bool overflow)
+    {
+        IntPtr dpi=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try { return ReadButtons(overflow); }
+        finally { if(dpi!=IntPtr.Zero)SetThreadDpiAwarenessContext(dpi); }
+    }
+
+    static List<TrayButton> ReadButtons(bool overflow)
     {
         IntPtr host = overflow ? FindWindow("TopLevelWindowForOverflowXamlIsland",null)
                                : FindWindow("Shell_TrayWnd",null);
         if (overflow && host==IntPtr.Zero) host=FindWindow("NotifyIconOverflowWindow",null);
-        var result = new List<TrayItem>();
+        var result = new List<TrayButton>();
         if (host==IntPtr.Zero || (overflow && !IsWindowVisible(host))) return result;
         AE chevron = null;
+        var chevronArea=System.Windows.Rect.Empty;
         try
         {
             AE root = AE.FromHandle(host);
-            var buttons = root.FindAll(TreeScope.Descendants, new OrCondition(
-                new PropertyCondition(AE.AutomationIdProperty,"NotifyItemIcon"),
-                new PropertyCondition(AE.AutomationIdProperty,"SystemTrayIcon"),
-                new PropertyCondition(AE.ClassNameProperty,"SystemTray.NormalButton")));
+            // Fetch the properties with the enumeration, not one cross-process
+            // request for every registry entry / visible button pair.
+            var request=new CacheRequest();
+            request.Add(AE.AutomationIdProperty);
+            request.Add(AE.NameProperty);
+            request.Add(AE.BoundingRectangleProperty);
+            AutomationElementCollection buttons;
+            using(request.Activate())
+                buttons = root.FindAll(TreeScope.Descendants, new OrCondition(
+                    new PropertyCondition(AE.AutomationIdProperty,"NotifyItemIcon"),
+                    new PropertyCondition(AE.AutomationIdProperty,"SystemTrayIcon"),
+                    new PropertyCondition(AE.ClassNameProperty,"SystemTray.NormalButton")));
             foreach (AE button in buttons)
             {
                 try
                 {
-                    var current=button.Current;
+                    var current=button.Cached;
                     string id=current.AutomationId;
                     string name=(current.Name ?? "").Trim();
                     if (name.Length==0) continue;
@@ -358,20 +505,15 @@ public static class DockTray
                         if (name.Contains("\u9690\u85cf\u7684\u56fe\u6807") ||
                             name.IndexOf("hidden icons",StringComparison.OrdinalIgnoreCase)>=0 ||
                             name.IndexOf("overflow",StringComparison.OrdinalIgnoreCase)>=0)
+                        {
                             chevron=button;
+                            chevronArea=current.BoundingRectangle;
+                        }
                         continue;
                     }
                     if (!overflow && id!="NotifyItemIcon") continue;
-                    var icon = overflow ? null : Snapshot(host,button);
-                    if (icon==null && !overflow)
-                    {
-                        lock (Gate)
-                        {
-                            foreach (var old in pinned)
-                                if (old.Name==name) { icon=old.Icon; break; }
-                        }
-                    }
-                    result.Add(new TrayItem{Key="tray:"+name.ToLowerInvariant(),Name=name,Icon=icon,Button=button,Host=host});
+                    result.Add(new TrayButton{Key="tray:"+name.ToLowerInvariant(),Name=name,
+                        Button=button,Host=host,Area=current.BoundingRectangle});
                 }
                 catch (ElementNotAvailableException) {}
             }
@@ -379,13 +521,11 @@ public static class DockTray
         catch { if (overflow) return result; }
         if (overflow) return result;
         List<TrayItem> next=null;
-        IntPtr dpi=SetThreadDpiAwarenessContext(new IntPtr(-4));
-        try { next=Inventory(result,chevron,host); }
+        try { next=Inventory(result,chevronArea,host); }
         catch {}
-        finally { if(dpi!=IntPtr.Zero) SetThreadDpiAwarenessContext(dpi); }
-        lock (Gate)
+        if(next!=null)
         {
-            if(next!=null)
+            lock(Gate)
             {
                 var past=hidden;
                 hidden=next.OrderBy(t=> {
@@ -393,30 +533,42 @@ public static class DockTray
                     return i<0 ? int.MaxValue : i;
                 }).ToList();
             }
-            if (host!=shell || chevron!=null || result.Count>0 || next!=null)
+        }
+        if (host!=shell || chevron!=null || result.Count>0 || next!=null)
+        {
+            foreach(var t in result)
             {
-                foreach(var t in result)
+                // Registry PNGs keep their alpha and need no screen capture.
+                if(t.Icon==null && t.Button!=null)
                 {
-                    if(t.Button!=null||t.Identity.Size==0)continue;
+                    t.Icon=Snapshot(host,t.Button);
+                    if(t.Icon==null)
+                    {
+                        var old=pinned.Find(p=>p.Name==t.Name && p.Host==host);
+                        if(old!=null)t.Icon=old.Icon;
+                    }
+                }
+                if(t.Button==null && t.Identity.Size!=0)
+                {
                     var old=pinned.Find(p=>p.Key==t.Key && p.Host==host);
                     if(old!=null)t.Button=old.Button;
                 }
-                if (host!=shell || chevron!=null) arrow=chevron;
-                shell=host;
-                pinned=result;
             }
-            return new List<TrayItem>(pinned);
+            if (host!=shell || chevron!=null) arrow=chevron;
+            shell=host;
+            pinned=result;
         }
+        return pinned;
     }
 
     static int clicking;
-    static TrayItem Match(List<TrayItem> buttons,TrayItem item)
+    static TrayButton Match(List<TrayButton> buttons,TrayItem item)
     {
         Bounds b;
         var id=item.Identity;
         if(id.Size>0 && Shell_NotifyIconGetRect(ref id,out b)>=0)
         {
-            var hit=buttons.Find(t=>t.Button!=null && Contains(t.Button,b));
+            var hit=buttons.Find(t=>t.Button!=null && Contains(t.Area,b));
             if(hit!=null)return hit;
         }
         var same=buttons.Where(t=>t.Button!=null && (t.Key==item.Key ||
@@ -426,72 +578,67 @@ public static class DockTray
 
     // Resolve the actual XAML button only for a user activation. Merely viewing
     // the Dock grid or syncing its theme must never raise Explorer's overflow.
-    internal static void Click(TrayItem item,bool right)
+    internal static async void Click(TrayItem item,bool right)
     {
-        if(Interlocked.Exchange(ref clicking,1)!=0)return;
-        var thread=new Thread(delegate(){
-            IntPtr dpi=SetThreadDpiAwarenessContext(new IntPtr(-4));
-            try
-            {
-                if(!item.Overflow && Activate(item.Button,item.Host,right))return;
-                var app=System.Windows.Application.Current;
-                if(app==null || app.Dispatcher.HasShutdownStarted)return;
-                bool opened=false;
-                if(item.Overflow)
-                {
-                    AE a;IntPtr h;
-                    lock(Gate){a=arrow;h=shell;}
-                    opened=Activate(a,h,false);
-                }
-                if(!opened)
-                {
-                    app.Dispatcher.Invoke(new Action(delegate{Shell.Borrow(right?1700:950);}));
-                    Thread.Sleep(100);
-                    var visible=Get(false);
-                    if(!item.Overflow)
-                    {
-                        var actual=Match(visible,item);
-                        if(actual!=null)Activate(actual.Button,actual.Host,right);
-                        return;
-                    }
-                    if(!ToggleOverflow())return;
-                }
-                for(int i=0;i<12;i++)
-                {
-                    Thread.Sleep(i==0?65:35);
-                    var actual=Match(Get(true),item);
-                    if(actual==null)continue;
-                    if(!Activate(actual.Button,actual.Host,right))continue;
-                    if(right)return;
-                    Thread.Sleep(120);
-                    break;
-                }
-                if(Get(true).Count!=0)ToggleOverflow();
-            }
-            catch {}
-            finally
-            {
-                if(dpi!=IntPtr.Zero)SetThreadDpiAwarenessContext(dpi);
-                Interlocked.Exchange(ref clicking,0);
-            }
-        });
-        thread.IsBackground=true;
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
+        if(stopping || Interlocked.Exchange(ref clicking,1)!=0)return;
+        try
+        {
+            var loop=await worker.Value.ConfigureAwait(false);
+            await loop.InvokeAsync(delegate{ClickOnWorker(item,right);}).Task.ConfigureAwait(false);
+        }
+        catch {}
+        finally { Interlocked.Exchange(ref clicking,0); }
     }
 
-    public static bool ToggleOverflow()
+    static void ClickOnWorker(TrayItem item,bool right)
     {
-        AE a;
-        IntPtr h;
-        lock (Gate) { a=arrow; h=shell; }
-        if (Activate(a,h,false)) return true;
-        Get(false);
-        lock (Gate) { a=arrow; h=shell; }
-        return Activate(a,h,false);
+        IntPtr dpi=SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try
+        {
+            if(!item.Overflow)
+            {
+                var current=pinned.Find(t=>t.Key==item.Key && t.Name==item.Name);
+                if(current!=null && Activate(current.Button,current.Host,right))return;
+            }
+            var app=System.Windows.Application.Current;
+            if(app==null || app.Dispatcher.HasShutdownStarted)return;
+            bool opened=item.Overflow && Activate(arrow,shell,false);
+            if(!opened)
+            {
+                app.Dispatcher.Invoke(new Action(delegate{Shell.Borrow(right?1700:950);}));
+                Thread.Sleep(100);
+                var visible=Scan(false);
+                if(!item.Overflow)
+                {
+                    var actual=Match(visible,item);
+                    if(actual!=null)Activate(actual.Button,actual.Host,right);
+                    return;
+                }
+                if(!ToggleOverflow())return;
+            }
+            for(int i=0;i<12 && !stopping;i++)
+            {
+                Thread.Sleep(i==0?65:35);
+                var actual=Match(Scan(true),item);
+                if(actual==null)continue;
+                if(!Activate(actual.Button,actual.Host,right))continue;
+                if(right)return;
+                Thread.Sleep(120);
+                break;
+            }
+            if(Scan(true).Count!=0)ToggleOverflow();
+        }
+        finally { if(dpi!=IntPtr.Zero)SetThreadDpiAwarenessContext(dpi); }
     }
 
-    internal static bool Activate(AE elem, IntPtr host, bool right)
+    static bool ToggleOverflow()
+    {
+        if (Activate(arrow,shell,false)) return true;
+        Scan(false);
+        return Activate(arrow,shell,false);
+    }
+
+    static bool Activate(AE elem, IntPtr host, bool right)
     {
         if (elem==null || host==IntPtr.Zero) return false;
         IntPtr dpi=SetThreadDpiAwarenessContext(new IntPtr(-4));

@@ -1,144 +1,148 @@
 using System;
-using System.IO;
-using System.Text;
 using System.Globalization;
-using System.Diagnostics;
-using System.Text.RegularExpressions;
 using System.Threading;
-using System.Web.Script.Serialization;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
-// CWUsageReporter publishes percentages but not reset timestamps. Query the
-// same quota-only RPC as AccountUsageClient, without account/read or secrets.
-public class QuotaFace : FrameworkElement
+// Dock windows and the settings preview share one sample, one timer and at
+// most one short-lived query. No polling until the user explicitly binds.
+public partial class QuotaFace : FrameworkElement
 {
-    class Sample {
-        public int Weekly=-1, Session=-1;
-        public DateTime Reset, At;
+    internal class Sample {
+        internal int Weekly=-1, Session=-1;
+        internal DateTime Reset, At;
+        internal string Account;
     }
-    static volatile Sample current=new Sample();
-    static long next;
-    static int busy;
-    static readonly string Local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     static readonly CultureInfo Inv=CultureInfo.InvariantCulture;
-    readonly DispatcherTimer timer = new DispatcherTimer();
+    static Sample current=new Sample();
+    static DateTime next;
+    static CancellationTokenSource pending;
+    static string operation,notice;
+    static readonly DispatcherTimer timer=new DispatcherTimer(DispatcherPriority.Background);
+    static event Action repaint;
+    internal static event Action Changed;
+    internal static bool Busy {get{return pending!=null;}}
+    internal static bool SigningIn {get{return operation=="login";}}
+    internal static string Status {
+        get{
+            if(!String.IsNullOrEmpty(notice))return notice;
+            if(!Looks.data.codexBound)return "登录 ChatGPT 查看 Codex 用量";
+            return "已绑定"+(String.IsNullOrEmpty(current.Account)?"":" · "+current.Account);
+        }
+    }
+    internal static string Summary {
+        get{
+            if(!Widgets.Enabled("cw"))return "小组件已关闭，自动刷新已暂停。";
+            if(!Looks.data.codexBound)return "使用独立的浏览器授权，登录后显示每周剩余额度和重置倒计时。";
+            if(current.Weekly<0&&current.Session<0)return "暂无额度数据，可稍后刷新。";
+            string text=current.Weekly<0?"暂无每周额度":"每周剩余 "+current.Weekly+"%";
+            if(current.Session>=0)text+="   ·   5 小时剩余 "+current.Session+"%";
+            return text+"   ·   "+current.At.ToString("HH:mm",Inv)+" 更新";
+        }
+    }
+    static QuotaFace(){
+        timer.Interval=TimeSpan.FromSeconds(15);
+        timer.Tick+=delegate{
+            if(repaint!=null)repaint();
+            if(DateTime.UtcNow>=next)Run("read");
+        };
+    }
     Sample shown;
     string remaining;
-    bool lightInk;
+    bool lightInk,active;
     public bool LightInk {get{return lightInk;} set{if(lightInk!=value){lightInk=value;InvalidateVisual();}}}
-    public QuotaFace()
-    {
-        timer.Interval=TimeSpan.FromSeconds(10);
-        timer.Tick+=delegate { Refresh(); };
-        Loaded+=delegate { timer.Start(); Refresh(); };
-        Unloaded+=delegate { timer.Stop(); };
+    public QuotaFace():this(false){}
+    internal QuotaFace(bool preview){
+        if(preview){
+            shown=new Sample{Weekly=68};remaining="3d";return;
+        }
+        if(Shell.StudioTesting)return;
+        Loaded+=delegate{Track(IsVisible);};
+        IsVisibleChanged+=delegate{Track(IsLoaded&&IsVisible);};
+        Unloaded+=delegate{Track(false);};
     }
-    static Map Child(Map parent,string key)
-    {
+    void Track(bool live){
+        if(active==live)return;
+        active=live;
+        if(active){repaint+=Apply;Apply();}
+        else repaint-=Apply;
+        Schedule();
+    }
+    static void Schedule(){
+        if(repaint==null||!Looks.data.codexBound||!Widgets.Enabled("cw")){timer.Stop();return;}
+        if(!timer.IsEnabled)timer.Start();
+        if(next<=DateTime.UtcNow&&!Busy)Run("read");
+    }
+    static Map Child(Map parent,string key){
         object v;
         return parent!=null && parent.TryGetValue(key,out v) ? v as Map : null;
     }
-    static Map Reply(Process p, int id)
-    {
-        Stopwatch watch=Stopwatch.StartNew();
-        var json=new JavaScriptSerializer();
-        while(watch.ElapsedMilliseconds<8000) {
-            var read=p.StandardOutput.ReadLineAsync();
-            if (!read.Wait((int)Math.Max(1,8000-watch.ElapsedMilliseconds)) || read.Result==null) break;
-            Map packet=json.Deserialize<Map>(read.Result);
-            object ident;
-            if (packet.TryGetValue("id",out ident) && Convert.ToString(ident,Inv)==id.ToString(Inv))
-                return Child(packet,"result");
+    internal static Sample Parse(Map answer){
+        var account=Child(answer,"account");
+        var result=new Sample();
+        if(account==null)return result;
+        object raw;
+        string email=account.TryGetValue("email",out raw)?raw as string:null;
+        int at=email==null?-1:email.LastIndexOf('@');
+        result.Account=at>0?email.Substring(0,1)+"***"+email.Substring(at):"ChatGPT";
+        var limits=Child(Child(answer,"rateLimitsByLimitId"),"codex")??Child(answer,"rateLimits");
+        foreach(string key in new[]{"primary","secondary"}){
+            Map window=Child(limits,key);
+            if(window==null||!window.TryGetValue("usedPercent",out raw)||raw==null)continue;
+            double used;
+            if(!double.TryParse(Convert.ToString(raw,Inv),NumberStyles.Float,Inv,out used)||!(used>=0&&used<=100))continue;
+            int left=(int)Math.Round(100-used,MidpointRounding.AwayFromZero);
+            int minutes;
+            if(!window.TryGetValue("windowDurationMins",out raw)||!int.TryParse(Convert.ToString(raw,Inv),out minutes))
+                minutes=key=="secondary"?10080:300;
+            if(minutes==300){result.Session=left;continue;}
+            if(minutes!=10080)continue;
+            result.Weekly=left;
+            long unix;
+            if(window.TryGetValue("resetsAt",out raw)&&long.TryParse(Convert.ToString(raw,Inv),out unix)&&unix>0&&unix<253402300799)
+                result.Reset=DateTimeOffset.FromUnixTimeSeconds(unix).LocalDateTime;
         }
-        return null;
+        result.At=DateTime.Now;
+        return result;
     }
-    static Sample Actual()
-    {
-        string root=Path.Combine(Local,@"OpenAI\Codex\bin");
-        string[] files=Directory.GetFiles(root,"codex.exe",SearchOption.AllDirectories);
-        Array.Sort(files,(a,b)=>File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a)));
-        if(files.Length==0) return null;
-        var si=new ProcessStartInfo(files[0],"app-server") {
-            UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden,
-            RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
-            StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8
-        };
-        using(var p=Process.Start(si)) {
-            try {
-                p.ErrorDataReceived+=delegate {};
-                p.BeginErrorReadLine();
-                p.StandardInput.AutoFlush=true;
-                p.StandardInput.WriteLine(@"{""id"":1,""method"":""initialize"",""params"":{""clientInfo"":{""name"":""sunny-dock-quota"",""version"":""1.0""}}}");
-                if(Reply(p,1)==null) return null;
-                p.StandardInput.WriteLine(@"{""method"":""initialized""}");
-                p.StandardInput.WriteLine(@"{""id"":2,""method"":""account/rateLimits/read""}");
-                var answer=Reply(p,2);
-                var limits=Child(Child(answer,"rateLimitsByLimitId"),"codex") ?? Child(answer,"rateLimits");
-                var result=new Sample { At=DateTime.Now };
-                foreach(var key in new[]{"primary","secondary"}) {
-                    Map window=Child(limits,key);
-                    object raw;
-                    if(window==null || !window.TryGetValue("usedPercent",out raw) || raw==null) continue;
-                    double used=Convert.ToDouble(raw,Inv);
-                    if(!(used>=0 && used<=100)) continue;
-                    int left=(int)Math.Round(100-used,MidpointRounding.AwayFromZero);
-                    bool week=window.TryGetValue("windowDurationMins",out raw) && raw!=null ? Convert.ToInt32(raw,Inv)>=1440 : key=="secondary";
-                    if(!week) { result.Session=left; continue; }
-                    result.Weekly=left;
-                    if(window.TryGetValue("resetsAt",out raw) && raw!=null)
-                        result.Reset=DateTimeOffset.FromUnixTimeSeconds(Convert.ToInt64(raw,Inv)).LocalDateTime;
-                }
-                return result.Weekly<0 ? null : result;
-            }
-            finally {
-                try { p.StandardInput.Close(); } catch {}
-                try { if(!p.WaitForExit(1200)) p.Kill(); } catch {}
-            }
-        }
+    internal static void Pause(){
+        timer.Stop();
+        if(pending!=null&&operation!="logout")pending.Cancel();
     }
-    static Sample Report()
-    {
-        string file=Path.Combine(Local,@"CWUsageReporter\reporter.log");
-        using(var f=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
-            f.Position=Math.Max(0,f.Length-16384);
-            using(var reader=new StreamReader(f,Encoding.UTF8)) {
-                var m=Regex.Match(reader.ReadToEnd(),@"(?m)^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) 本机额度：5小时剩余 (?:([0-9]+)%|—)，每周剩余 ([0-9]+)%\r?$",RegexOptions.RightToLeft);
-                if(!m.Success) return null;
-                DateTime stamp=DateTime.ParseExact(m.Groups[1].Value,"yyyy-MM-dd HH:mm:ss",Inv);
-                if(stamp<DateTime.Now.AddMinutes(-20) || stamp>DateTime.Now.AddMinutes(1)) return null;
-                return new Sample { At=stamp,Weekly=Int32.Parse(m.Groups[3].Value,Inv),
-                    Session=m.Groups[2].Success ? Int32.Parse(m.Groups[2].Value,Inv) : -1 };
-            }
+    internal static async void Run(string action){
+        if(Shell.StudioTesting||Busy||(action!="logout"&&!Widgets.Enabled("cw")))return;
+        if(action=="read"&&!Looks.data.codexBound)return;
+        var request=pending=new CancellationTokenSource();
+        var ui=Dispatcher.CurrentDispatcher;
+        operation=action;notice=action=="login"?"正在打开浏览器…":action=="logout"?"正在解除绑定…":"正在刷新用量…";
+        if(Changed!=null)Changed();
+        try{
+            var result=await Task.Run(()=>CodexClient.Query(action,request.Token,delegate{
+                if(!ui.HasShutdownStarted)ui.BeginInvoke(new Action(delegate{
+                    if(pending!=request||request.IsCancellationRequested)return;
+                    notice="请在浏览器中完成登录";
+                    if(Changed!=null)Changed();
+                }));
+            }));
+            current=Parse(result);
+            bool bound=current.Account!=null;
+            if(bound!=Looks.data.codexBound){Looks.data.codexBound=bound;Looks.Save();}
+            notice=bound||action=="logout"?null:"未登录或登录已过期，请重新绑定";
+        }catch(CodexClient.Failure ex){
+            notice=request.IsCancellationRequested?null:ex.Message;
+        }catch{notice="刷新失败，请稍后重试";}
+        finally{
+            pending=null;operation=null;request.Dispose();
+            next=DateTime.UtcNow.AddMinutes(5);
+            if(repaint!=null)repaint();
+            if(Changed!=null)Changed();
+            Schedule();
         }
     }
-    void Refresh()
-    {
-        Apply();
-        if(DateTime.UtcNow.Ticks<Interlocked.Read(ref next) || Interlocked.CompareExchange(ref busy,1,0)!=0) return;
-        ThreadPool.QueueUserWorkItem(delegate {
-            try {
-                Sample old=current, local=null, online=null;
-                try { local=Report(); } catch {}
-                bool lookup=old.Reset<=DateTime.Now || old.At<DateTime.Now.AddMinutes(-10);
-                if(lookup) try { online=Actual(); } catch {}
-                if(online!=null) current=online;
-                else if(local!=null && local.At>old.At && local.Weekly<=100) {
-                    if(old.Reset>local.At) local.Reset=old.Reset;
-                    current=local;
-                }
-                else if(old.At<DateTime.Now.AddMinutes(-20) || (old.Reset!=default(DateTime) && old.Reset<=DateTime.Now)) current=new Sample();
-                Interlocked.Exchange(ref next,DateTime.UtcNow.AddSeconds(lookup && online==null ? 180 : 45).Ticks);
-                if (!Dispatcher.HasShutdownStarted) Dispatcher.BeginInvoke(new Action(Apply));
-            }
-            catch {}
-            finally { Interlocked.Exchange(ref busy,0); }
-        });
-    }
-    // Countdown to the end of the current weekly window. Report timestamps
-    // only establish freshness and cannot substitute for the server deadline.
+    // Only server reset timestamps can drive the weekly countdown.
     static string Countdown(DateTime deadline,DateTime now)
     {
         if(deadline==default(DateTime)) return "—";
@@ -154,65 +158,150 @@ public class QuotaFace : FrameworkElement
         string value=Countdown(sample.Reset,DateTime.Now);
         if(sample==shown && value==remaining) return;
         shown=sample;remaining=value;
-        ToolTip=shown.Weekly<0 ? "CW · 暂无每周额度数据" :
-            "CW · 每周剩余 "+shown.Weekly+"%"+(shown.Session<0 ? "" : " · 5小时剩余 "+shown.Session+"%")+
+        ToolTip=shown.Weekly<0 ? "Codex 用量 · "+Status :
+            "Codex 用量 · 每周剩余 "+shown.Weekly+"%"+(shown.Session<0 ? "" : " · 5小时剩余 "+shown.Session+"%")+
             (value=="—" ? "\n暂无本周额度到期时间" : "\n本周额度到期 "+shown.Reset.ToString("M月d日 HH:mm",Inv));
         InvalidateVisual();
     }
-    static readonly Typeface font=new Typeface(new FontFamily("Segoe UI"),FontStyles.Normal,FontWeights.Bold,FontStretches.Normal);
-    static void Text(DrawingContext dc,string value,Point center,double width,double size,Brush brush)
-    {
-        Geometry g=new FormattedText(value,Inv,FlowDirection.LeftToRight,font,size,brush,1.0).BuildGeometry(new Point());
-        Rect r=g.Bounds;
-        if(r.IsEmpty) return;
-        double k=Math.Min(1,width/r.Width);
-        dc.PushTransform(new TranslateTransform(center.X-(r.Left+r.Width/2)*k,center.Y-(r.Top+r.Height/2)*k));
-        dc.PushTransform(new ScaleTransform(k,k));dc.DrawGeometry(brush,null,g);dc.Pop();dc.Pop();
+    // All layers are defined in one 100 × 100 square. The badge stays on
+    // the exact arc endpoint, including at three and nine o'clock.
+    const double Radius=35, HalfStroke=4.5, BadgeHeight=21, Corner=8.75;
+    static class Dial {
+        internal static readonly Typeface Font=new Typeface(new FontFamily("Bahnschrift, Segoe UI"),
+            FontStyles.Normal,FontWeights.Bold,FontStretches.Condensed);
+        internal static readonly Geometry Band=Ring();
+        static Geometry Ring(){
+            var ring=new GeometryGroup{FillRule=FillRule.EvenOdd};
+            ring.Children.Add(new EllipseGeometry(new Point(),Radius+HalfStroke,Radius+HalfStroke));
+            ring.Children.Add(new EllipseGeometry(new Point(),Radius-HalfStroke,Radius-HalfStroke));
+            ring.Freeze();return ring;
+        }
+        static Color Tint(int rgb,byte alpha=255){
+            return Color.FromArgb(alpha,(byte)(rgb>>16),(byte)(rgb>>8),(byte)rgb);
+        }
+        static Brush Fade(Color top,Color bottom){
+            var b=new LinearGradientBrush(top,bottom,new Point(.32,0),new Point(.68,1));
+            b.Freeze();return b;
+        }
+        static Pen Outline(Brush brush,double width){
+            var pen=new Pen(brush,width);pen.Freeze();return pen;
+        }
+        static Brush Bevel(){
+            double outer=Radius+HalfStroke;
+            var b=new RadialGradientBrush{MappingMode=BrushMappingMode.Absolute,Center=new Point(),
+                GradientOrigin=new Point(),RadiusX=outer,RadiusY=outer};
+            b.GradientStops.Add(new GradientStop(Tint(0x07182E,74),(Radius-HalfStroke)/outer));
+            b.GradientStops.Add(new GradientStop(Tint(0x07182E,0),(Radius-2)/outer));
+            b.GradientStops.Add(new GradientStop(Tint(0xFFFFFF,72),(Radius+1.5)/outer));
+            b.GradientStops.Add(new GradientStop(Tint(0xFFFFFF,0),(Radius+3.5)/outer));
+            b.GradientStops.Add(new GradientStop(Tint(0x07182E,54),1));
+            b.Freeze();return b;
+        }
+        internal static readonly Brush Gloss=Bevel();
+        internal static readonly Brush PaleTrack=Fade(Tint(0xF1FAFF,117),Tint(0xBDD6EB,84));
+        internal static readonly Brush DarkTrack=Fade(Tint(0x102842,105),Tint(0x3E5368,78));
+        internal static readonly Pen Rim=Outline(Fade(Tint(0xFFFFFF,194),Tint(0x102340,97)),1.15);
+        internal static readonly Pen Edge=Outline(new SolidColorBrush(Tint(0x07152B,70)),1.9);
+        internal static readonly Pen PaleHalo=Outline(new SolidColorBrush(Tint(0xFFFFFF,122)),1.6);
+        internal static readonly Pen DarkHalo=Outline(new SolidColorBrush(Tint(0x08162D,116)),1.6);
+        internal sealed class Tone {
+            internal readonly Brush Light,Dark,Badge;
+            internal Tone(int lightTop,int lightBottom,int darkTop,int darkBottom,int top,int bottom){
+                Light=Fade(Tint(lightTop),Tint(lightBottom));
+                Dark=Fade(Tint(darkTop),Tint(darkBottom));
+                Badge=Fade(Tint(top),Tint(bottom));
+            }
+        }
+        // Bright arcs on dark glass, richer midtones on pale glass. Keep the
+        // label sufficiently dark for white numbers throughout the gradient.
+        internal static readonly Tone Normal=new Tone(0x52E6CC,0x35ACFA,0x08B998,0x086EBD,0x078277,0x075DA6);
+        internal static readonly Tone Low=new Tone(0xFFDA86,0xFF903C,0xFFAF39,0xDC6016,0xC6600B,0xA13C1A);
+        internal static readonly Tone Critical=new Tone(0xFF9C90,0xFF5876,0xFF6B54,0xD42353,0xD84048,0xA51E48);
+    }
+    static Geometry Sector(Point end,bool large){
+        var g=new StreamGeometry();
+        using(var c=g.Open()){
+            c.BeginFigure(new Point(),true,true);
+            c.LineTo(new Point(0,-50),false,false);
+            c.ArcTo(new Point(end.X*50/Radius,end.Y*50/Radius),new Size(50,50),0,large,
+                SweepDirection.Clockwise,false,false);
+        }
+        g.Freeze();return g;
+    }
+    static Geometry Label(string value,Point center,double width,double height,Rect avoid,double gap){
+        var glyphs=new FormattedText(value,Inv,FlowDirection.LeftToRight,Dial.Font,100,Brushes.White,1.0)
+            .BuildGeometry(new Point());
+        var r=glyphs.Bounds;
+        if(r.IsEmpty||r.Width<=0||r.Height<=0)return Geometry.Empty;
+        double k=Math.Min(width/r.Width,height/r.Height);
+        if(!avoid.IsEmpty){
+            // Fit the centered countdown to the rounded label, never shift it
+            // off-axis. At the side of the ring only long times need to shrink.
+            double lo=0,hi=k;
+            for(int i=0;i<9;i++){
+                double x=Math.Max(0,Math.Abs(avoid.X+avoid.Width/2)-(avoid.Width/2-Corner)-r.Width*k/2);
+                double y=Math.Max(0,Math.Abs(avoid.Y+avoid.Height/2)-(avoid.Height/2-Corner)-r.Height*k/2);
+                if(x*x+y*y>=(Corner+gap)*(Corner+gap)){
+                    lo=k;if(k==hi)break;
+                }else hi=k;
+                k=(lo+hi)/2;
+            }
+            k=lo;
+        }
+        var result=new GeometryGroup{Transform=new MatrixTransform(k,0,0,k,
+            center.X-(r.X+r.Width/2)*k,center.Y-(r.Y+r.Height/2)*k)};
+        result.Children.Add(glyphs);result.Freeze();return result;
+    }
+    DrawingGroup face;
+    Rect badge;
+    Geometry timeLabel;
+    string drawnTime;
+    bool drawnLight,drawnSmall;
+    int drawnPercent;
+    void BuildDial(int pct,bool small){
+        drawnLight=lightInk;drawnSmall=small;drawnPercent=pct;
+        face=new DrawingGroup();badge=Rect.Empty;timeLabel=null;
+        using(var dc=face.Open()){
+            var tone=pct<=10?Dial.Critical:pct<=25?Dial.Low:Dial.Normal;
+            if(pct<100)dc.DrawGeometry(lightInk?Dial.PaleTrack:Dial.DarkTrack,null,Dial.Band);
+            double angle=Math.Max(0,pct)*Math.PI/50;
+            var end=new Point(Radius*Math.Sin(angle),-Radius*Math.Cos(angle));
+            if(pct>0){
+                // The sector reveals part of the same annulus as the base.
+                // There is no independent stroked arc or overhanging round cap.
+                if(pct<100)dc.PushClip(Sector(end,pct>50));
+                dc.DrawGeometry(lightInk?tone.Light:tone.Dark,null,Dial.Band);
+                if(pct<100)dc.Pop();
+            }
+            dc.DrawGeometry(Dial.Gloss,null,Dial.Band);
+            if(pct>=0){
+                double width=pct==100?42:pct<10?26:28+6*Math.Pow(end.Y/Radius,2);
+                badge=new Rect(end.X-width/2,end.Y-BadgeHeight/2,width,BadgeHeight);
+                if(!small)dc.DrawRoundedRectangle(null,Dial.Edge,badge,Corner,Corner);
+                dc.DrawRoundedRectangle(tone.Badge,Dial.Rim,badge,Corner,Corner);
+                var percent=Label(pct.ToString(Inv)+"%",end,width-5,13,Rect.Empty,0);
+                dc.DrawGeometry(Brushes.White,null,percent);
+            }
+        }
+        face.Freeze();
     }
     protected override void OnRender(DrawingContext dc)
     {
         double side=Math.Min(ActualWidth,ActualHeight);
-        if(side<=0) return;
-        dc.PushTransform(new TranslateTransform(ActualWidth/2,ActualHeight/2));
-        dc.PushTransform(new ScaleTransform(side/100,side/100));
+        if(side<=0)return;
         Sample q=shown??current;
         int pct=q.Weekly;
-        Brush ink=new SolidColorBrush(lightInk?Colors.White:Color.FromRgb(32,32,34));
-        var high=pct<0 ? Color.FromRgb(115,118,124) : pct<=10 ? Color.FromRgb(255,100,86) :
-            pct<=25 ? Color.FromRgb(251,149,53) : Color.FromRgb(14,186,150);
-        var low=pct<0 ? Color.FromRgb(62,65,70) : pct<=10 ? Color.FromRgb(190,31,39) :
-            pct<=25 ? Color.FromRgb(187,76,7) : Color.FromRgb(0,108,95);
-        var color=new LinearGradientBrush(high,low,80);
-        Brush shade=new SolidColorBrush(Color.FromArgb(74,11,12,16));
-        Brush catchLight=new SolidColorBrush(Color.FromArgb(156,255,255,255));
-        dc.DrawEllipse(null,new Pen(catchLight,9.5),new Point(0,1.3),38,38);
-        dc.DrawEllipse(null,new Pen(shade,9.5),new Point(0,-.7),38,38);
-        var track=new LinearGradientBrush(lightInk?Color.FromArgb(89,255,255,255):Color.FromArgb(108,29,30,34),
-            lightInk?Color.FromArgb(183,255,255,255):Color.FromArgb(165,39,40,43),90);
-        dc.DrawEllipse(null,new Pen(track,8),new Point(),38,38);
-        double angle=Math.Max(0,pct)*Math.PI/50;
-        Point end=new Point(38*Math.Sin(angle),-38*Math.Cos(angle));
-        var pen=new Pen(color,8){StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
-        if(pct==100) dc.DrawEllipse(null,pen,new Point(),38,38);
-        else if(pct>0) {
-            var segment=new StreamGeometry();
-            using(var c=segment.Open()){
-                c.BeginFigure(new Point(0,-38),false,false);
-                c.ArcTo(end,new Size(38,38),0,pct>50,SweepDirection.Clockwise,true,false);
-            }
-            dc.DrawGeometry(null,pen,segment);
-        }
-        double w=pct==100 ? 48 : pct<10 ? 31 : 40;
-        end.X=Math.Max(-49+w/2,Math.Min(49-w/2,end.X));
-        dc.DrawRoundedRectangle(shade,null,new Rect(end.X-w/2,end.Y-8,w,22),10,10);
-        dc.DrawRoundedRectangle(color,new Pen(new LinearGradientBrush(Colors.White,Color.FromArgb(43,33,35,38),90),.85),
-            new Rect(end.X-w/2,end.Y-11,w,22),10,10);
-        Text(dc,pct<0 ? "—" : pct.ToString(Inv)+"%",end,w-5,18,Brushes.White);
-        double shift=Math.Abs(end.Y)<22 ? -Math.Sign(end.X)*(w/2-6) : 0;
+        bool small=side<30;
+        if(face==null||drawnPercent!=pct||drawnLight!=lightInk||drawnSmall!=small)BuildDial(pct,small);
         string time=remaining??Countdown(q.Reset,DateTime.Now);
-        double width=shift==0?60:41;
-        Text(dc,time,new Point(shift,1.5),width,27,lightInk?shade:catchLight);
-        Text(dc,time,new Point(shift,0),width,27,ink);
-        dc.Pop();dc.Pop();
+        if(timeLabel==null||time!=drawnTime){
+            timeLabel=Label(time,new Point(),time=="—"?23:52,19,badge,small?3.4:2.6);
+            drawnTime=time;
+        }
+        dc.PushTransform(new MatrixTransform(side/100,0,0,side/100,ActualWidth/2,ActualHeight/2));
+        dc.DrawDrawing(face);
+        if(!small)dc.DrawGeometry(null,lightInk?Dial.DarkHalo:Dial.PaleHalo,timeLabel);
+        dc.DrawGeometry(lightInk?Brushes.White:Brushes.Black,null,timeLabel);
+        dc.Pop();
     }
 }

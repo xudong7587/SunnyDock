@@ -6,7 +6,7 @@ using System.Windows.Media;
 partial class SunnyStart {
     // Snapshot of the four groups in the reference. IDs are resolved from
     // Windows on each load, so the menu never needs Start11 or its registry.
-    List<FavoriteGroup> OriginalPins(List<StartProgram> extra){
+    static List<FavoriteGroup> OriginalPins(List<StartProgram> programs){
         var apps=new Dictionary<string,StartProgram>(StringComparer.OrdinalIgnoreCase);
         foreach(var p in programs)if(!apps.ContainsKey(p.Name))apps.Add(p.Name,p);
 

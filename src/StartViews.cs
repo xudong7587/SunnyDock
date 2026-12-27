@@ -11,7 +11,10 @@ using System.Web.Script.Serialization;
 partial class SunnyStart {
     public sealed class MenuView {
         public bool Grid=true,ShowNames=true;
-        public int ListPx=23,GridPx=34,Favorites=36;
+        // Older preferences rendered the favorites as icons only.
+        public bool ShowFavoriteNames=false;
+        public int ListPx=23,GridPx=66,Favorites=68;
+        internal static MenuView NewDesign(){return new MenuView{ShowFavoriteNames=true};}
     }
     static string ViewFile {get{return Path.Combine(Shell.Dir,"start-view.json");}}
     static int Clamp(int n,int min,int max){return Math.Max(min,Math.Min(n,max));}
@@ -25,12 +28,11 @@ partial class SunnyStart {
                 return v;
             }
         }catch(Exception ex){Shell.Log("Menu layout: "+ex.Message);}
-        return new MenuView();
+        return MenuView.NewDesign();
     }
     MenuView view;
     bool viewDirty;
     int appColumns=1,appWheel,favWheel;
-    UniformGrid currentLine;
     Border listButton,gridButton;
     ToggleButton namesToggle;
     static readonly ControlTemplate LineTemplate=new ControlTemplate(typeof(ListBoxItem)){
@@ -54,9 +56,13 @@ partial class SunnyStart {
     void ZoomFavorites(int delta,double y){
         int size=Clamp(view.Favorites+4*Wheel(ref favWheel,delta),20,92);
         if(size==view.Favorites)return;
+        view.Favorites=size;
+        ReflowFavorites(y);
+    }
+    void ReflowFavorites(double y){
+        viewDirty=true;
         var offset=favoriteScroll.VerticalOffset;
         double ratio=(offset+y)/Math.Max(1,favoriteScroll.ExtentHeight);
-        view.Favorites=size;viewDirty=true;
         SizeFavorites(favoriteGrid.ActualWidth);
         DrawFavorites();
         favoriteScroll.UpdateLayout();
@@ -79,7 +85,7 @@ partial class SunnyStart {
     void ChangeView(bool grid){
         if(view.Grid==grid)return;
         view.Grid=grid;appWheel=0;
-        UpdateModes();ReflowApps(0);query.Focus();
+        UpdateModes();ReflowApps(0);if(!preview)query.Focus();
     }
     static ScrollViewer Viewer(DependencyObject root){
         var result=root as ScrollViewer;
@@ -89,14 +95,14 @@ partial class SunnyStart {
         }
         return null;
     }
-    static ListBoxItem HostFor(Border cell){return (ListBoxItem)((UniformGrid)cell.Parent).Tag;}
     void ReflowApps(double pointer){
         viewDirty=true;
         var panel=Viewer(list);
         Border anchor=null;double target=0,nearest=Double.MaxValue;
         if(panel!=null&&panel.VerticalOffset>0){
-            foreach(var cell in visibleRows){
-                if(!cell.IsVisible||!cell.IsLoaded)continue;
+            foreach(var item in visibleRows){
+                var cell=item.Element;
+                if(cell==null||!cell.IsVisible||!cell.IsLoaded)continue;
                 double top=cell.TranslatePoint(new Point(),list).Y;
                 double distance=Math.Abs(top+cell.ActualHeight*.5-Math.Max(0,pointer));
                 if(distance<nearest){nearest=distance;target=top;anchor=cell;}
@@ -105,21 +111,23 @@ partial class SunnyStart {
         var program=anchor==null?null:anchor.Tag as StartProgram;
         ShowRows();
         if(program==null||panel==null)return;
-        anchor=visibleRows.FirstOrDefault(c=>c.Tag==program);
-        if(anchor==null)return;
-        list.ScrollIntoView(HostFor(anchor));
+        var entry=visibleRows.FirstOrDefault(c=>c.Program==program);
+        if(entry==null)return;
+        list.ScrollIntoView(entry.Line);
         list.UpdateLayout();
-        if(anchor.IsVisible){
+        anchor=entry.Element;
+        if(anchor!=null&&anchor.IsVisible){
             double next=anchor.TranslatePoint(new Point(),list).Y;
             panel.ScrollToVerticalOffset(Math.Max(0,panel.VerticalOffset+next-target));
         }
     }
     void Highlight(int index){
-        if(selection>=0&&selection<visibleRows.Count)visibleRows[selection].Background=Brushes.Transparent;
+        if(SelectedApp!=null&&SelectedApp.Element!=null)SelectedApp.Element.Background=Brushes.Transparent;
         selection=index;
-        if(index<0||index>=visibleRows.Count)return;
-        var cell=visibleRows[index];cell.Background=SelectedTint;
-        list.ScrollIntoView(HostFor(cell));
+        var cell=SelectedApp;
+        if(cell==null)return;
+        if(cell.Element!=null)cell.Element.Background=SelectedTint;
+        list.ScrollIntoView(cell.Line);
     }
     void UpdateModes(){
         namesToggle.Visibility=view.Grid?Visibility.Visible:Visibility.Collapsed;
@@ -132,6 +140,12 @@ partial class SunnyStart {
         }
     }
     ToggleButton NameSwitch(){
+        string label=main.ColumnDefinitions[1].Width.Value>=205?"名称":null;
+        return NameSwitch(label,"应用名称",view.ShowNames,delegate(bool show){
+            view.ShowNames=show;ReflowApps(0);
+        });
+    }
+    ToggleButton NameSwitch(string label,string description,bool initial,Action<bool> apply){
         var thumb=new Border{Width=12,Height=12,Background=Brushes.White,CornerRadius=new CornerRadius(6),
             HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(2,0,0,0),
             Effect=Skin.Shadow(.32,2,.7)};
@@ -139,14 +153,16 @@ partial class SunnyStart {
         thumb.RenderTransform=slide;
         var track=new Border{Width=28,Height=16,CornerRadius=new CornerRadius(8),Child=thumb};
         var line=new StackPanel{Orientation=Orientation.Horizontal,Background=Brushes.Transparent,Height=26};
-        var title=LabelOf("名称",12,false);
-        title.Margin=new Thickness(0,0,5,0);
-        if(main.ColumnDefinitions[1].Width.Value>=205)line.Children.Add(title);
+        if(label!=null){
+            var title=LabelOf(label,12,false);
+            title.Margin=new Thickness(0,0,5,0);
+            line.Children.Add(title);
+        }
         line.Children.Add(track);
-        var toggle=new ToggleButton{Content=line,IsChecked=view.ShowNames,Cursor=Cursors.Hand,
+        var toggle=new ToggleButton{Content=line,IsChecked=initial,Cursor=Cursors.Hand,
             Margin=new Thickness(4,0,5,4),VerticalAlignment=VerticalAlignment.Center,
             Template=new ControlTemplate(typeof(ToggleButton)){VisualTree=new FrameworkElementFactory(typeof(ContentPresenter))}};
-        System.Windows.Automation.AutomationProperties.SetName(toggle,"显示应用名称");
+        System.Windows.Automation.AutomationProperties.SetName(toggle,"显示"+description);
         Action<bool> display=delegate(bool animate){
             bool on=toggle.IsChecked==true;
             var position=on?12d:0d;
@@ -157,12 +173,11 @@ partial class SunnyStart {
                 slide.BeginAnimation(TranslateTransform.XProperty,new System.Windows.Media.Animation.DoubleAnimation(
                     old,position,TimeSpan.FromMilliseconds(115)){FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
             track.Background=BrushOf(on?"#1385F5":(lightText?"#73000000":"#67313B4A"));
-            toggle.ToolTip=on?"隐藏应用名称":"显示应用名称";
+            toggle.ToolTip=(on?"隐藏":"显示")+description;
         };
         display(false);
         RoutedEventHandler changed=delegate{
-            view.ShowNames=toggle.IsChecked==true;display(true);
-            ReflowApps(0);query.Focus();
+            display(true);apply(toggle.IsChecked==true);query.Focus();
         };
         toggle.Checked+=changed;toggle.Unchecked+=changed;
         return toggle;
