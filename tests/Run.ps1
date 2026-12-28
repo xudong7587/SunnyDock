@@ -8,7 +8,7 @@ try {
     $checks=@('Optics')
     if(!$OpticsOnly){
         if($Render){$checks+='Render'}else{$checks+='Layout'}
-        if($Icons){$checks+='Icons'}
+        if($Icons){$checks+='Icons';$checks+='StarterUpgrade'}
         if($Catalog){$checks+='Catalog'}
         if($Capture){$checks+='Capture'}
         if($Start){$checks+='Start'}

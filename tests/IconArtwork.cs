@@ -53,10 +53,40 @@ internal static class IconArtworkChecks {
             brush.Color=Colors.White;
             var white=Render(icon,40);
             int changed=0;
-            for(int i=0;i<black.Length;i+=4)
-                if(black[i+3]>200&&black[i]<5&&white[i]>200)changed++;
+            for(int i=0;i<black.Length;i+=4){
+                if(black[i+3]>200&&black[i]<90&&white[i]>180&&white[i]-black[i]>115)changed++;
+                if(black[i+3]>=250)
+                    Check(Math.Max(black[i],Math.Max(black[i+1],black[i+2]))<=170,key+" has a white bevel in dark ink");
+            }
             Check(changed>100,key+" did not track the divider brush");
         }
+    }
+    static void CornerCoverage(){
+        const int side=128;
+        var pixels=new byte[side*side*4];
+        int partial=0;
+        for(int y=0;y<side;y++)for(int x=0;x<side;x++){
+            double dx=Math.Max(0,Math.Abs(x+.5-side*.5)-32);
+            double dy=Math.Max(0,Math.Abs(y+.5-side*.5)-32);
+            double coverage=Math.Max(0,Math.Min(1,24.5-Math.Sqrt(dx*dx+dy*dy)));
+            int k=4*(y*side+x);
+            pixels[k+2]=255;
+            pixels[k+3]=(byte)Math.Round(coverage*255);
+            if(pixels[k+3]>=96&&pixels[k+3]<=186)partial++;
+        }
+        pixels[4*(side*64+64)+3]=44;
+        var image=IconFrame.Display(pixels,side,side);
+        Check(image.PixelWidth==112&&image.PixelHeight==112,"rounded tile bounds");
+        var result=new byte[112*112*4];image.CopyPixels(result,112*4,0);
+        int retained=0;
+        for(int k=0;k<result.Length;k+=4){
+            int a=result[k+3];
+            if(a>=96&&a<=186)retained++;
+            Check(result[k+2]==a,"premultiplied corner colour");
+        }
+        Check(partial>20&&retained==partial,"lost fractional coverage on curved edges");
+        Check(result[4*(112*56+56)+3]==44,"enclosed translucency");
+        Console.WriteLine("PASS rounded icon alpha coverage, premultiplied colour and enclosed transparency");
     }
     static void StandardFrame(int side){
         int inset=side/32;
@@ -129,7 +159,7 @@ internal static class IconArtworkChecks {
         var names=Directory.GetFiles(icons,"*.png").Select(Path.GetFileName).ToArray();
         foreach(string name in names)File.Copy(Path.Combine(icons,name),Path.Combine(folder,name));
         ChevronUpgrade(icons,folder,index);
-        Silhouette(false);Silhouette(true);StandardFrame(256);StandardFrame(640);Ink();
+        Silhouette(false);Silhouette(true);StandardFrame(256);StandardFrame(640);CornerCoverage();Ink();
         Check(IconFrame.Display(new byte[64*64*4],64,64)==null,"empty image");
         foreach(string name in names)index[name]=name;
         Looks.data.art=index;

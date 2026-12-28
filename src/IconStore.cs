@@ -28,7 +28,11 @@ public static class IconStore {
        BitmapSource src=b;
        if(Math.Max(b.PixelWidth,b.PixelHeight)>edge){
           double ratio=(double)edge/Math.Max(b.PixelWidth,b.PixelHeight);
-          src=new TransformedBitmap(b,new ScaleTransform(ratio,ratio));
+          // Interpolate colour weighted by coverage. Transparent padding
+          // may contain arbitrary RGB and must not tint the curved edge.
+          if(display&&src.Format!=PixelFormats.Pbgra32)
+              src=new FormatConvertedBitmap(src,PixelFormats.Pbgra32,null,0);
+          src=new TransformedBitmap(src,new ScaleTransform(ratio,ratio));
        }
        src=new FormatConvertedBitmap(src,display?PixelFormats.Bgra32:PixelFormats.Pbgra32,null,0);
        int w=src.PixelWidth,h=src.PixelHeight;

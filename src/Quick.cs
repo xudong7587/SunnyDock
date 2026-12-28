@@ -1,7 +1,7 @@
 using System;
 using System.Management;
 using System.Runtime.InteropServices;
-using System.Threading;
+using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Windows.Controls.Primitives;
 using System.Windows;
@@ -10,8 +10,57 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
 
+// One queue per control, owned by the WPF dispatcher. A read in flight may
+// finish after a new panel opens or after a drag starts. Serialize hardware
+// access across openings and expose the newest gesture until it settles.
+internal sealed class QuickState {
+ readonly Func<int,Task<int>> access;
+ readonly int spacing;
+ int confirmed=-2,requested=-1,pending=-1;
+ bool active;
+ Action failure;
+ internal event Action Changed;
+ internal int Value {get{return Writing?requested:confirmed;}}
+ internal bool Writing {get{return requested>=0;}}
+ internal QuickState(Func<int,Task<int>> access,int spacing=0){
+    this.access=access;this.spacing=spacing;
+ }
+ void Notify(){if(Changed!=null)Changed();}
+ internal void Read(){if(!active)Run();}
+ internal void Write(int value,Action failed=null){
+    if(value<0||value==Value)return;
+    requested=pending=value;failure=failed;
+    Notify();
+    if(!active)Run();
+ }
+ async void Run(){
+    active=true;
+    try{
+       do{
+          int job=pending;pending=-1;
+          var failed=failure;failure=null;
+          int result;
+          try{result=await access(job);}catch{result=-1;}
+          int previous=Value;
+          // A transient background read failure must not erase a good value.
+          if(result>=0||confirmed<0||job>=0)confirmed=result;
+          if(pending<0){
+             requested=-1;
+             if(previous!=Value||job>=0)Notify();
+             if(result<0&&failed!=null)failed();
+          }
+          if(job>=0&&spacing>0)await Task.Delay(spacing);
+       }while(pending>=0);
+    }finally{active=false;}
+ }
+}
+
 public class QuickPanel {
  readonly Dock owner;
+ static readonly QuickState wifiState=new QuickState(v=>v<0?DockRadio.Read(true):DockRadio.Set(true,v==1));
+ static readonly QuickState bluetoothState=new QuickState(v=>v<0?DockRadio.Read(false):DockRadio.Set(false,v==1));
+ static readonly QuickState volumeState=new QuickState(v=>Task.Run(()=>Volume(v)),18);
+ readonly QuickState brightnessState;
  Window panel;
  internal bool IsOpen {get{return panel!=null;}}
  FrameworkElement anchor;
@@ -19,6 +68,16 @@ public class QuickPanel {
  readonly DispatcherTimer hide=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(365)};
  public QuickPanel(Dock owner){
     this.owner=owner;
+    // The panel instance lives with one Dock/screen. Never carry a laptop
+    // WMI target or an external display's brightness to another screen.
+    var screen=owner.screen;
+    string wmi=null;
+    brightnessState=new QuickState(v=>Task.Run(delegate{
+       var current=System.Windows.Forms.Screen.FromRectangle(screen.Bounds);
+       if(current.DeviceName!=screen.DeviceName||current.Bounds!=screen.Bounds)return -1;
+       if(v<0)wmi=null;
+       return Brightness(v,screen.Bounds,ref wmi);
+    }),55);
     delay.Tick+=delegate{delay.Stop();if(anchor!=null&&anchor.IsMouseOver)Show(false);};
     hide.Tick+=delegate{
        if(panel!=null&&panel.IsMouseCaptureWithin)return;
@@ -57,7 +116,7 @@ public class QuickPanel {
        var radios=new UniformGrid{Columns=2,Rows=1,Margin=new Thickness(-4,0,-4,4)};
        Action wifi,bluetooth;
        radios.Children.Add(RadioTile(true,out wifi));radios.Children.Add(RadioTile(false,out bluetooth));stack.Children.Add(radios);
-       var volume=new Level(true,rect);var brightness=new Level(false,rect);
+       var volume=new Level(true,volumeState);var brightness=new Level(false,brightnessState);
        stack.Children.Add(volume);stack.Children.Add(brightness);
        var actions=new UniformGrid{Columns=3,Rows=1,Margin=new Thickness(-3,9,-3,0)};
        actions.Children.Add(Shortcut("\uEC46","夜间模式",delegate{OpenSettings("ms-settings:nightlight");}));
@@ -72,7 +131,7 @@ public class QuickPanel {
        Action read=delegate{
           dwell.Stop();
           if(started||win!=panel||!win.IsVisible)return;
-          started=true;volume.Read();brightness.Read();wifi();bluetooth();
+          started=true;volumeState.Read();brightnessState.Read();wifi();bluetooth();
        };
        dwell.Tick+=delegate{if(win.IsMouseOver||(anchor!=null&&anchor.IsMouseOver))read();};
        win.MouseEnter+=delegate{hide.Stop();read();};
@@ -109,47 +168,37 @@ public class QuickPanel {
     row.Children.Add(disc);
     var text=new StackPanel{Margin=new Thickness(7,0,0,0),VerticalAlignment=VerticalAlignment.Center};
     text.Children.Add(Skin.Label(name,13,"#212124",true));
-    var status=Skin.Label("读取中",11,"#626266");text.Children.Add(status);row.Children.Add(text);
-    int state=-2;bool busy=false;
-    Action<int> display=delegate(int value){
-       state=value;
+    var cache=wifi?wifiState:bluetoothState;
+    var status=Skin.Label("",11,"#626266");text.Children.Add(status);row.Children.Add(text);
+    Action display=delegate{
+       int value=cache.Value;
        disc.Background=Skin.Brush(value==1?"#1679F7":"#16000000");
        glyph.Foreground=value==1?Brushes.White:Skin.Brush("#343436");
-       status.Text=value==1?"已开启":value==0?"已关闭":"系统设置";
+       status.Text=cache.Writing?"切换中":value==1?"已开启":value==0?"已关闭":value==-2?"读取中":"系统设置";
     };
-    var toggle=Skin.Hit(row,async delegate{
-       if(busy||state==-2)return;
-       if(state<0){OpenSettings(url);return;}
-       busy=true;status.Text="切换中";
-       try{
-          int next=await DockRadio.Set(wifi,state==0);
-          display(next);
-          if(next<0 && sheet.IsLoaded)OpenSettings(url);
-       }catch{display(-1);}finally{busy=false;}
+    display();
+    var toggle=Skin.Hit(row,delegate{
+       if(cache.Writing||cache.Value==-2)return;
+       if(cache.Value<0){OpenSettings(url);return;}
+       cache.Write(cache.Value==0?1:0,delegate{
+          if(sheet.IsVisible&&Window.GetWindow(sheet)==panel)OpenSettings(url);
+       });
     },"#00FFFFFF","#0A000000",11);
     toggle.ToolTip="切换"+name;split.Children.Add(toggle);
     var timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(3)};
-    Action read=async delegate{
-       if(busy)return;
-       busy=true;
-       try{display(await DockRadio.Read(wifi));}catch{display(-1);}finally{busy=false;}
-    };
-    timer.Tick+=delegate{read();};start=delegate{timer.Start();read();};
-    sheet.Unloaded+=delegate{timer.Stop();};return sheet;
+    timer.Tick+=delegate{cache.Read();};start=delegate{timer.Start();cache.Read();};
+    sheet.Loaded+=delegate{cache.Changed+=display;display();};
+    sheet.Unloaded+=delegate{cache.Changed-=display;timer.Stop();};return sheet;
  }
  class Level:StackPanel {
-    readonly bool sound;
-    readonly System.Drawing.Rectangle screen;
+    readonly QuickState cache;
     readonly TextBlock value=new TextBlock{Text="…",Foreground=Skin.Brush("#525258"),FontSize=12,FontWeight=FontWeights.SemiBold,HorizontalAlignment=HorizontalAlignment.Right};
     readonly Border fill=new Border{CornerRadius=new CornerRadius(14),HorizontalAlignment=HorizontalAlignment.Left,Width=0,
        Background=new LinearGradientBrush(Color.FromRgb(255,255,255),Color.FromRgb(248,248,249),85)};
     readonly Grid track=new Grid{Height=26,Background=Brushes.Transparent};
-    readonly object gate=new object();
-    int current=-1,pending=-1,initial=-1,steps;
-    string wmi;
-    bool busy;
-    public Level(bool audio,System.Drawing.Rectangle display){
-       sound=audio;screen=display;Height=61;
+    int current=-2,initial=-1,steps;
+    public Level(bool sound,QuickState state){
+       cache=state;Height=61;
        FontFamily font=new FontFamily("Microsoft YaHei UI");
        var top=new Grid{Height=26,Margin=new Thickness(3,3,3,0)};
        top.Children.Add(new TextBlock{Text=sound?"音量":"亮度",FontSize=13,FontFamily=font,FontWeight=FontWeights.SemiBold,Foreground=Skin.Brush("#28282B")});
@@ -163,7 +212,7 @@ public class QuickPanel {
        track.Children.Add(symbol);Children.Add(track);
        track.Cursor=Cursors.Hand;
        track.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){
-           if(current<0&&value.Text!="…"){Shell.Keys(65);return;}
+           if(current==-1){Shell.Keys(65);return;}
            track.CaptureMouse();Change(e.GetPosition(track).X);
        };
        track.MouseMove+=delegate(object sender,MouseEventArgs e){if(track.IsMouseCaptured&&e.LeftButton==MouseButtonState.Pressed)Change(e.GetPosition(track).X);};
@@ -171,19 +220,23 @@ public class QuickPanel {
        track.MouseWheel+=delegate(object sender,MouseWheelEventArgs e){
            int delta=Math.Sign(e.Delta)*2;
            if(current>=0)Set(current+delta);
-           else if(value.Text=="…")steps+=delta;
+           else if(current==-2)steps+=delta;
        };
        track.SizeChanged+=delegate{if(current>=0)Display(current);};
+       ShowValue();
+       Loaded+=delegate{cache.Changed+=ShowValue;ShowValue();};
+       Unloaded+=delegate{cache.Changed-=ShowValue;};
     }
-    public void Read(){
-       ThreadPool.QueueUserWorkItem(delegate{
-          int v=Access(-1);Dispatcher.BeginInvoke(new Action(delegate{
-              if(!IsVisible)return;
-              Display(v);
-              // Accept the first gesture even if the monitor is still responding.
-              if(v>=0&&(initial>=0||steps!=0))Set((initial>=0?initial:v)+steps);
-          }));
-       });
+    void ShowValue(){
+       int v=cache.Value;
+       if(current==v)return;
+       Display(v);
+       // Accept the first gesture even if the monitor is still responding.
+       if(v>=0&&(initial>=0||steps!=0)){
+          int target=(initial>=0?initial:v)+steps;
+          initial=-1;steps=0;
+          if(IsVisible)Set(target);
+       }
     }
     void Display(int v){
         current=v;value.Text=v<0?"打开快速设置":v+"%";
@@ -192,22 +245,10 @@ public class QuickPanel {
     void Change(double x){
         int v=(int)Math.Round(100*x/Math.Max(1,track.ActualWidth));
         if(current>=0)Set(v);
-        else if(value.Text=="…"){initial=Math.Max(0,Math.Min(100,v));steps=0;}
+        else if(current==-2){initial=Math.Max(0,Math.Min(100,v));steps=0;}
     }
     void Set(int v){
-        v=Math.Max(0,Math.Min(100,v));if(v==current)return;Display(v);
-        lock(gate){pending=v;if(busy)return;busy=true;}
-        ThreadPool.QueueUserWorkItem(delegate{
-           for(;;){
-              int next;
-              lock(gate){next=pending;pending=-1;if(next<0){busy=false;return;}}
-              if(Access(next)<0)Dispatcher.BeginInvoke(new Action(delegate{if(current==next)Display(-1);}));
-              Thread.Sleep(sound?18:55);
-           }
-        });
-    }
-    int Access(int v){
-        try{return sound?Volume(v):Brightness(v,screen,ref wmi);}catch{return -1;}
+        cache.Write(Math.Max(0,Math.Min(100,v)));
     }
  }
  [ComImport,Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class Devices{}

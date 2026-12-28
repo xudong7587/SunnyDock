@@ -33,6 +33,8 @@ internal static class DockChecks {
                     TrayPinChecks.Run();Dock.VerifyMinimizeFrames();
                     return OpticsCheck.Run();
                 case "Icons":return IconArtworkChecks.Run();
+                case "StarterUpgrade":StarterUpgradeChecks.Run();return 0;
+                case "GlassPair":Settings.RenderGlassPair();return 0;
                 case "Catalog":return LocalCatalogCheck();
                 case "Capture":return CaptureCheck.Run();
                 case "Start":return StartCheck.Run();
@@ -45,6 +47,7 @@ internal static class DockChecks {
             app.Startup+=async delegate{
                 try{
                     Config();
+                    await QuickCacheChecks.Run();
                     await Layout(args[1]=="Render");
                     Console.WriteLine("PASS settings, migration, color, spacing, widget modes and icon size");
                     app.Shutdown(0);
@@ -158,16 +161,16 @@ internal static class DockChecks {
         Looks.Load();
         var fresh=Looks.data;
         Check(fresh.scale==163&&fresh.iconSize==42&&fresh.spacing==8&&fresh.bottomGap==4&&
-            fresh.whiteDivider==true&&fresh.primaryOnly&&fresh.clock==2&&fresh.date==1&&fresh.frames,"first run design");
+            fresh.whiteDivider==true&&fresh.primaryOnly&&fresh.clock==2&&fresh.date==2&&fresh.frames,"first run design");
         Check(fresh.rightOrder.SequenceEqual(new[]{"up","control","cw","clock","date"})&&
-            fresh.hiddenWidgets.Count==0&&fresh.manualWidgetGlass&&fresh.quotaStyle==0&&fresh.widgetThemes.Count==4&&
+            fresh.hiddenWidgets.Count==0&&!fresh.manualWidgetGlass&&fresh.quotaStyle==0&&fresh.widgetThemes.Count==4&&
             new[]{"up","control","clock","date"}.All(id=>!fresh.widgetThemes[id]),"widget layout");
         Func<Finish,int[]> values=f=>new[]{f.opacity,f.frost,f.highlight,f.shadow,f.refraction,f.radius};
         Check(fresh.mode==0&&values(Looks.Now).SequenceEqual(new[]{8,0,33,12,10,15})&&
             values(fresh.styles[1]).SequenceEqual(new[]{56,84,52,36,20,15})&&
             values(fresh.styles[2]).SequenceEqual(new[]{30,48,68,42,52,15}),"default Dock materials");
         Check(values(Looks.WidgetFinish).SequenceEqual(new[]{18,0,33,12,10,15})&&
-            fresh.widgetGlass!=Looks.WidgetPreset(),"independent manual widget glass");
+            fresh.widgetGlass==null,"default glass follows Dock");
         Check(fresh.startMode==0&&fresh.startAppearance==0&&
             values(Looks.StartFinish).SequenceEqual(new[]{0,90,21,0,4,14})&&
             values(fresh.startStyles[1]).SequenceEqual(new[]{88,95,52,36,20,22})&&
@@ -182,9 +185,9 @@ internal static class DockChecks {
         Check(!fresh.codexBound&&fresh.order.Count==0&&fresh.art.Count==0&&fresh.pinnedTray.Count==0,
             "no personal data in new design");
         Looks.Save();Looks.Load();
-        Check(Looks.data.primaryOnly&&Looks.data.whiteDivider==true&&Looks.data.manualWidgetGlass&&
+        Check(Looks.data.primaryOnly&&Looks.data.whiteDivider==true&&!Looks.data.manualWidgetGlass&&
             Looks.data.favoriteGroupGap==1&&
-            values(Looks.WidgetFinish).SequenceEqual(values(fresh.widgetGlass)),"new defaults survive reload");
+            values(Looks.WidgetFinish).SequenceEqual(new[]{18,0,33,12,10,15}),"new defaults survive reload");
         Looks.data.whiteDivider=false;Looks.data.primaryOnly=false;Looks.data.ResetLayout();
         Check(Looks.data.whiteDivider==true&&!Looks.data.primaryOnly,"reset layout preserves screen choice");
         File.WriteAllText(path,"{\"mode\":2,\"whiteDivider\":true,\"spacing\":6,\"scale\":163}");
@@ -223,6 +226,7 @@ internal static class DockChecks {
         dock.VerifyMinimizeTarget();
         dock.CheckPinDrops();
         await dock.VerifyDockMotion();
+        await dock.VerifyIdleRendering();
         dock.Close();
         // Leave the synthetic tray and size extremes behind. Render the same
         // keycaps and first-run layout a fresh install would use.

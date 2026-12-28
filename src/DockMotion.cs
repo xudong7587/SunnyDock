@@ -14,6 +14,7 @@ public partial class Dock {
         internal double x,y,scale,opacity;
     }
     sealed class DockMotion {
+        internal int started;
         internal readonly Dictionary<string,SlotPose> poses=new Dictionary<string,SlotPose>();
         internal readonly List<Tile> departing=new List<Tile>();
         internal double width;
@@ -85,6 +86,7 @@ public partial class Dock {
         if(!before.interrupted&&keys.SetEquals(before.poses.Keys))return;
         before.removing=before.poses.Keys.Any(key=>!keys.Contains(key));
         motion=before;
+        motion.started=Environment.TickCount;
         // Keep hover displacement on its own layer. It remains responsive
         // during a reflow, and never overwrites the positional animation.
         foreach(var t in tiles){

@@ -57,46 +57,17 @@ public static class AppArtwork {
         }
         if(frame)Edge(d);
     }
-    static readonly Geometry arrow=Path("M16,65 L50,31 L84,65");
-    // Opposed switches. The upper thumb is knocked out of a solid track
-    // so each switch remains legible with only one shared foreground colour.
-    static readonly Geometry switches=Path(
-        "F0 M23,10 H77 A17,17 0 0 1 77,44 H23 A17,17 0 0 1 23,10 Z "+
-        "M67,27 A10,10 0 1 1 87,27 A10,10 0 1 1 67,27 Z "+
-        "M23,56 H77 A17,17 0 0 1 77,90 H23 A17,17 0 0 1 23,56 Z "+
-        "M23,63 H77 A10,10 0 0 1 77,83 H23 A10,10 0 0 1 23,63 Z "+
-        "M16,73 A7,7 0 1 1 30,73 A7,7 0 1 1 16,73 Z");
-    static void Mark(DrawingContext d,Brush ink,Geometry face,Geometry line,double thickness){
-        if(line!=null)d.DrawGeometry(null,Line(ink,thickness),line);
-        if(face!=null)d.DrawGeometry(ink,null,face);
-    }
-    static void RaisedMark(DrawingContext d,Brush ink,Geometry face,Geometry line=null,double thickness=0){
-        // Give the mark a light upper bevel and a short cast shadow, both
-        // baked into the icon cache. The actual face keeps the divider brush.
-        if(!ink.IsFrozen){
-            d.PushTransform(new TranslateTransform(1.2,4.3));
-            Mark(d,Solid("43111F34"),face,line,thickness);
-            d.Pop();
-            d.PushTransform(new TranslateTransform(.76,2.72));
-            Mark(d,Solid("9225354B"),face,line,thickness);
-            d.Pop();
-            d.PushTransform(new TranslateTransform(-.91,-2.42));
-            Mark(d,Solid("B8FFFFFF"),face,line,thickness);
-            d.Pop();
-        }
-        Mark(d,ink,face,line,thickness);
-    }
-    internal static FrameworkElement WidgetGlyph(string id,double size,Brush ink){
+    internal static FrameworkElement WidgetGlyph(string id,double size,SolidColorBrush ink){
+        if(id=="up"||id=="control")return ReliefGlyph.Create(id,size,ink);
         var group=new DrawingGroup();
         using(var d=group.Open()){
             d.DrawRectangle(Brushes.Transparent,null,new Rect(0,0,100,100));
-            if(id=="control")RaisedMark(d,ink,switches);
-            else if(id=="cw"){
+            if(id=="cw"){
                 // A static settings thumbnail. Never sample live quota.
                 d.DrawEllipse(null,Line(Solid("C6D2DD"),10),new Point(50,50),39,39);
                 d.DrawGeometry(null,Line(Fade("15CEAB","007E73",75),10),Path("M50 11 A39 39 0 1 1 11 50"));
                 d.DrawGeometry(null,Line(ink,7),Path("M50 31 V50 L63 59"));
-            }else if(id=="up")RaisedMark(d,ink,null,arrow,12);
+            }
             else{
                 d.DrawRoundedRectangle(null,Line(ink,7),new Rect(10,16,80,68),11,11);
                 d.DrawLine(Line(ink,7),new Point(10,37),new Point(90,37));

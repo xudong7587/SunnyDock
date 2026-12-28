@@ -27,6 +27,12 @@ public sealed class GlassPlate : Decorator {
     static readonly Brush tileFilm=Film(false),panelFilm=Film(true),lip=Lip();
     readonly bool panel;
     Brush background,borderBrush;
+    Brush surfaceLight;
+    internal bool Recessed;
+    internal Brush SurfaceLight {
+        get{return surfaceLight;}
+        set{if(surfaceLight!=value){surfaceLight=value;InvalidateVisual();}}
+    }
     double radius;
     Thickness padding;
     public GlassPlate(double radius,bool panel){
@@ -168,6 +174,7 @@ public sealed class GlassPlate : Decorator {
         }
         Paint(dc,outline,w,h);
         if(filmOpacity>0){dc.PushOpacity(filmOpacity);dc.DrawGeometry(Brushes.White,null,outline);dc.Pop();}
+        if(surfaceLight!=null)dc.DrawGeometry(surfaceLight,null,outline);
         if(BorderBrush==Brushes.Transparent)return;
         double thickness=background==null?.75:.42;
         if(edge==null||edge.Brush!=BorderBrush||edge.Thickness!=thickness){

@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 using Screen=System.Windows.Forms.Screen;
 using Forms=System.Windows.Forms;
 using System.Text;
-[assembly:System.Reflection.AssemblyVersion("1.1.26.0")]
+[assembly:System.Reflection.AssemblyVersion("1.1.27.0")]
 [assembly:System.Reflection.AssemblyTitle("SunnyDock")]
 [assembly:System.Reflection.AssemblyCompany("xudong7587")]
 
@@ -264,6 +264,9 @@ public static class Shell {
      app.Exit+=delegate{startKey.Dispose();};
      var minimize=new MinimizeMotion();
      app.Exit+=delegate{minimize.Dispose();};
+     var rendering=new IdleRendering();
+     app.Exit+=delegate{rendering.Dispose();};
+     Later(2200,async delegate{await rendering.Start();});
      Later(80,delegate{StartPrograms.Watch();StartCatalog.Snapshot();SunnyStart.Preload();});
      var themes=new ThemeActivation(app.Dispatcher);
      app.Exit+=delegate{themes.Dispose();};
@@ -281,7 +284,7 @@ public static class Shell {
         if(stop.WaitOne(0)){Quit();return;}
         if(closing)return;
         if(guard.HasExited){Quit();return;}
-        if(n%4==3){Arrange();RefreshApps(true);}
+        if(n%4==3){Arrange();RefreshApps(true);rendering.Poll();}
         if(showMenu.WaitOne(0)&&views.Count>0)views[0].ToggleStart();
         if(n%45==44)UpdateTray();
         foreach(var v in views)v.Tick();
@@ -338,7 +341,7 @@ public partial class Looks {
     rightOrder=new List<string>{"up","control","cw","clock","date"};
  }
  internal static Looks NewDesign(){
-    var design=new Looks{primaryOnly=true,clock=2,date=1,manualWidgetGlass=true,widgetGlass=WidgetPreset()};
+    var design=new Looks{primaryOnly=true,clock=2,date=2,manualWidgetGlass=false,quotaStyle=0};
     design.ResetLayout();
     design.ResetFavoriteSpacing();
     foreach(string id in new[]{"up","control","clock","date"})

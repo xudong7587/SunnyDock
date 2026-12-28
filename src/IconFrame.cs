@@ -42,6 +42,17 @@ internal sealed class IconFrame {
     static void Visit(int i,byte[] data,int[] labels,int[] queue,ref int end){
         if(labels[i]==0&&data[4*i+3]<246){labels[i]=1;queue[end++]=i;}
     }
+    // The display raster has already been downsampled. Mid-alpha pixels
+    // represent fractional coverage of the outline, especially on curves.
+    // Roll off faint exterior matte smoothly, preserving the coverage ramp
+    // from alpha 96 onwards. Opaque interiors and enclosed glass are untouched.
+    static byte ExteriorAlpha(int a){
+        if(a<=16)return 0;
+        if(a>=96)return (byte)a;
+        double t=(a-16)/80.0;
+        // Cubic Hermite with slope 0 at the cutoff and 1 at full coverage.
+        return (byte)(t*t*(208-112*t)+.5);
+    }
     static void Clean(byte[] data,int w,int h,int peak,bool opaque){
         int count=w*h;
         if(componentIds==null||componentIds.Length<count){
@@ -60,7 +71,7 @@ internal sealed class IconFrame {
             }
             for(int j=0;j<end;j++){
                 int i=queue[j],x=i%w,k=i*4+3;
-                data[k]=(byte)Math.Max(0,((data[k]-186)*246+30)/60);
+                data[k]=ExteriorAlpha(data[k]);
                 if(x>0)Visit(i-1,data,labels,queue,ref end);
                 if(x<w-1)Visit(i+1,data,labels,queue,ref end);
                 if(i>=w)Visit(i-w,data,labels,queue,ref end);

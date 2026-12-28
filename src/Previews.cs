@@ -36,7 +36,7 @@ public class PreviewShelf {
     readonly Dock owner;
     readonly List<Card> cards=new List<Card>();
     readonly Stack<Window> spare=new Stack<Window>();
-    readonly DispatcherTimer trim=new DispatcherTimer{Interval=TimeSpan.FromSeconds(10)};
+    readonly DispatcherTimer trim=new DispatcherTimer{Interval=TimeSpan.FromSeconds(3)};
     readonly DispatcherTimer delay=new DispatcherTimer(),hide=new DispatcherTimer(),watch=new DispatcherTimer();
     FrameworkElement anchor;
     DockApp app;
@@ -55,7 +55,7 @@ public class PreviewShelf {
         watch.Interval=TimeSpan.FromMilliseconds(570);
         watch.Tick+=delegate{
             if(anchor==null||!anchor.IsVisible){Dismiss();return;}
-            if(!Over&&!hide.IsEnabled)hide.Start();
+            if(!Over){if(!hide.IsEnabled)hide.Start();return;}
             if(cards.Any(c=>!c.Valid))Redraw();
         };
         trim.Tick+=delegate{Trim();};
@@ -74,7 +74,8 @@ public class PreviewShelf {
         if(IsOpen)hide.Start();
         else{anchor=null;app=null;}
     }
-    // Reuse only the common one- and two-window cases. Never retain the
+    const int MaxCards=7;
+    // Reuse up to one shelf for fast re-entry. Never retain the
     // source thumbnail, icon, menu or app callbacks while hidden.
     Window TakeWindow(){
         while(spare.Count>0){
@@ -82,7 +83,7 @@ public class PreviewShelf {
             if(new WindowInteropHelper(cached).Handle!=IntPtr.Zero)return cached;
         }
         var w=new Window{
-            Owner=owner,Title="SunnyDock · 预览",WindowStyle=WindowStyle.None,
+            Owner=owner,Title="SunnyDock · 预览",WindowStyle=WindowStyle.None,Width=1,Height=1,
             ShowActivated=false,ShowInTaskbar=false,ResizeMode=ResizeMode.NoResize,Topmost=true,
             WindowStartupLocation=WindowStartupLocation.Manual,Cursor=Cursors.Hand,
             Background=new LinearGradientBrush(Color.FromRgb(85,114,152),Color.FromRgb(36,54,82),74)
@@ -120,7 +121,7 @@ public class PreviewShelf {
             try{
                 var w=c.view;w.Tag=null;
                 if(w.ContextMenu!=null)w.ContextMenu.IsOpen=false;
-                if(w.IsVisible&&owner.IsVisible&&spare.Count<2){
+                if(w.IsVisible&&owner.IsVisible&&spare.Count<MaxCards){
                     w.Hide();w.Content=null;w.ContextMenu=null;spare.Push(w);
                 }else w.Close();
             }catch(InvalidOperationException){}
@@ -132,8 +133,10 @@ public class PreviewShelf {
         delay.Stop();Free();anchor=null;app=null;first=0;
     }
     async void Redraw(){
+        int ticket=unchecked(revision+1);
         try{
-            var focus=anchor;var current=app;Free();anchor=focus;app=current;
+            var focus=anchor;var current=app;Free();
+            if(ticket!=revision||anchor!=focus||app!=current)return;
             if(anchor==null||!anchor.IsVisible||app==null||!owner.IsVisible){Dismiss();return;}
             var targets=app.Windows.Where(IsWindowVisible).Distinct().ToArray();
             if(targets.Length==0){Dismiss();return;}
@@ -143,17 +146,17 @@ public class PreviewShelf {
             double sx=matrix.M11,sy=matrix.M22;
             double available=(point.Y-b.Top)/sy-38;
             if(available<58){Dismiss();return;}
-            int count=Math.Min(targets.Length,Math.Max(1,Math.Min(7,(int)(available/94))));
+            int count=Math.Min(targets.Length,Math.Max(1,Math.Min(MaxCards,(int)(available/94))));
             first=Math.Min(first,targets.Length-count);
             double bottom=point.Y/sy-20;
             double capW=Math.Min(targets.Length==1?226:198,b.Width/sx-24);
             double capH=Math.Min(targets.Length==1?149:128,(available-(count-1)*9)/count);
-            int ticket=revision;
             for(int i=0;i<count;i++){
                 // Show the nearest preview first and let input and rendering
                 // run between additional native window registrations.
                 if(i>0){
-                    await Task.Delay(16);
+                    await Task.Delay(i==1?16:42);
+                    await Dispatcher.Yield(DispatcherPriority.Background);
                     if(ticket!=revision)return;
                     if(!focus.IsVisible||!owner.IsVisible){Dismiss();return;}
                 }
@@ -163,11 +166,6 @@ public class PreviewShelf {
                 if(String.IsNullOrWhiteSpace(caption))caption=app.Name;
                 var w=c.view=TakeWindow();
                 cards.Add(c);
-                var fallback=new StackPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(6)};
-                fallback.Children.Add(new Image{Source=app.Icon,Width=31,Height=31});
-                fallback.Children.Add(new TextBlock{Text=caption,TextTrimming=TextTrimming.CharacterEllipsis,
-                    FontSize=11,Foreground=Brushes.White,TextAlignment=TextAlignment.Center,Margin=new Thickness(0,5,0,0)});
-                w.Content=fallback;
                 var handle=new WindowInteropHelper(w).EnsureHandle();
                 if(c.Valid)c.thumb=WindowThumbnail.Open(handle,h);
                 var size=c.thumb!=null?c.thumb.Size:new System.Drawing.Size(168,96);
@@ -192,14 +190,19 @@ public class PreviewShelf {
                 if(ticket!=revision)return;
                 if(c.thumb!=null){
                     Box bounds;
-                    if(GetWindowRect(handle,out bounds)){
-                        if(!c.thumb.Draw(new System.Drawing.Rectangle(0,0,bounds.right-bounds.left,bounds.bottom-bounds.top),255))c.Release();
-                        else if(!IsIconic(h))fallback.Visibility=Visibility.Hidden;
-                    }
+                    if(!GetWindowRect(handle,out bounds)||
+                        !c.thumb.Draw(new System.Drawing.Rectangle(0,0,bounds.right-bounds.left,bounds.bottom-bounds.top),255))c.Release();
+                }
+                if(c.thumb==null||IsIconic(h)){
+                    var fallback=new StackPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(6)};
+                    fallback.Children.Add(new Image{Source=app.Icon,Width=31,Height=31});
+                    fallback.Children.Add(new TextBlock{Text=caption,TextTrimming=TextTrimming.CharacterEllipsis,
+                        FontSize=11,Foreground=Brushes.White,TextAlignment=TextAlignment.Center,Margin=new Thickness(0,5,0,0)});
+                    w.Content=fallback;
                 }
             }
             watch.Start();
-        }catch(Exception ex){Shell.Log("Preview: "+ex.Message);Dismiss();}
+        }catch(Exception ex){Shell.Log("Preview: "+ex.Message);if(ticket==revision)Dismiss();}
     }
 }
 

@@ -42,11 +42,12 @@ public partial class Dock:Window {
  GlassPlate plate=new GlassPlate(14,true);
  readonly Border plateLayer=new Border{RenderTransformOrigin=new Point(.5,.5)};
  readonly ScaleTransform stretch=new ScaleTransform();
- readonly BitmapCache boardCache=new BitmapCache();
- readonly BitmapCache glyphCache=new BitmapCache();
+ BitmapCache boardCache=new BitmapCache();
+ BitmapCache glyphCache=new BitmapCache();
  readonly WidgetInk ink;
  readonly WidgetMaterial buttonGlass=new WidgetMaterial();
  class Tile{
+    public Border glyphLayer;
     public Border slot;public FrameworkElement icon;public double start,pitch,weight,velocity;public bool grow;
     public TranslateTransform offset=new TranslateTransform();
     public readonly MatrixTransform magnifier=new MatrixTransform();
@@ -77,7 +78,7 @@ public partial class Dock:Window {
     BindDrops();
     Closed+=delegate{
         FinishMotion();
-        if(animating)CompositionTarget.Rendering-=Frame;
+        StopHover();
         if(overflow!=null)overflow.IsOpen=false;
         if(commands!=null)commands.IsOpen=false;
     };
@@ -117,8 +118,8 @@ public partial class Dock:Window {
     // Cache the finished material, including its shadow. Keep a bounded
     // texture even on very wide monitors, and leave room for magnification.
     double resolution=k*source.CompositionTarget.TransformToDevice.M11;
-    boardCache.RenderAtScale=Math.Min(4096.0/(baseW+32),Math.Max(1,Math.Min(3,resolution)));
-    glyphCache.RenderAtScale=Math.Min(4,Math.Max(1,Math.Ceiling(resolution*1.4*2)/2));
+    SetCacheScale(Math.Min(4096.0/(baseW+32),Math.Max(1,Math.Min(3,resolution))),
+        Math.Min(4,Math.Max(1,Math.Ceiling(resolution*1.4*2)/2)));
     stretch.ScaleX=1;
     plate.Width=baseW;plate.Height=boardH;Canvas.SetTop(plateLayer,windowH-gap-boardH);
     Canvas.SetLeft(plateLayer,(Width/k-baseW)/2);
@@ -157,9 +158,10 @@ public partial class Dock:Window {
     if(action!=null)child.Effect=Shade(grow?3.9:1.8,grow?1.15:.65,grow?.31:.26);
     // Transform the cache as a unit. Scaling the source inside it would
     // force re-rasterization of the icon and its shadow on every frame.
-    box.Children.Add(new Border{Child=child,HorizontalAlignment=HorizontalAlignment.Center,
+    t.glyphLayer=new Border{Child=child,HorizontalAlignment=HorizontalAlignment.Center,
         VerticalAlignment=VerticalAlignment.Center,RenderTransformOrigin=new Point(.5,1),
-        RenderTransform=t.magnifier,CacheMode=grow?glyphCache:null});
+        RenderTransform=t.magnifier,CacheMode=grow?glyphCache:null};
+    box.Children.Add(t.glyphLayer);
     t.slot=new Border{Width=pitch,Height=boardH,RenderTransform=t.offset,Child=box};
     if(action!=null){
        t.slot.Cursor=Cursors.Hand;t.slot.ToolTip=text;
@@ -292,6 +294,7 @@ public partial class Dock:Window {
  bool fullCandidate;
  int stableFrames;
  public void Tick(){
+   CheckMotion(Environment.TickCount);
    bool candidate=Shell.Full(screen);
    if(candidate!=fullCandidate){fullCandidate=candidate;stableFrames=1;}
    else if(stableFrames<2)stableFrames++;
@@ -311,19 +314,42 @@ public partial class Dock:Window {
       tile.slot.ToolTip=caption;
    }
  }
- void Animate(){if(!dragging&&!animating&&SystemParameters.ClientAreaAnimation){previousFrame=TimeSpan.Zero;animating=true;CompositionTarget.Rendering+=Frame;}}
+ int hoverStarted;
+ double hoverX;
+ bool hoverOn;
+ void Animate(){
+    if(dragging||animating||!IsVisible||!SystemParameters.ClientAreaAnimation)return;
+    hoverStarted=Environment.TickCount;
+    previousFrame=TimeSpan.Zero;animating=true;CompositionTarget.Rendering+=Frame;
+ }
+ void StopHover(){
+    if(!animating)return;
+    animating=false;CompositionTarget.Rendering-=Frame;
+ }
+ // The compositor can stop delivering frames when a layered window is
+ // hidden or the display changes. Never wait forever for a final frame.
+ void CheckMotion(int now){
+    if(motion!=null&&(!IsVisible||unchecked((uint)(now-motion.started))>ExitMilliseconds+350))FinishMotion();
+    if(!animating||dragging||pressed!=null)return;
+    if(IsVisible&&unchecked((uint)(now-hoverStarted))<700)return;
+    bool on=IsVisible&&IsMouseOver&&Mouse.LeftButton==MouseButtonState.Released;
+    double x=on?Mouse.GetPosition(canvas).X-(Width/k-baseW)/2:0;
+    LayoutZoom(x,on,0,true);
+    StopHover();
+ }
  // sunny-touch 1.1.0 magnifier(): cosine weights, cumulative push, stretch and lift.
  void Frame(object sender,EventArgs e){
-    if(dragging){animating=false;CompositionTarget.Rendering-=Frame;return;}
+    if(dragging){StopHover();return;}
     var time=((RenderingEventArgs)e).RenderingTime;
     if(time==previousFrame)return;
     bool on=IsMouseOver&&Mouse.LeftButton==MouseButtonState.Released;
     double x=on?Mouse.GetPosition(canvas).X-(Width/k-baseW)/2:0;
+    if(on!=hoverOn||x!=hoverX){hoverX=x;hoverOn=on;hoverStarted=Environment.TickCount;}
     double dt=previousFrame==TimeSpan.Zero?1d/120:Math.Min(.045,Math.Max(0,(time-previousFrame).TotalSeconds));
     previousFrame=time;
-    if(!LayoutZoom(x,on,dt)){animating=false;CompositionTarget.Rendering-=Frame;}
+    if(!LayoutZoom(x,on,dt))StopHover();
  }
- bool LayoutZoom(double x,bool on,double dt){
+ bool LayoutZoom(double x,bool on,double dt,bool settle=false){
     double sum=0;bool changed=false;
     double freq=on?46:32,fall=Math.Exp(-freq*dt),size=IconSize;
     foreach(var t in tiles){
@@ -335,7 +361,7 @@ public partial class Dock:Window {
        if(w==0&&t.weight==0&&t.velocity==0)continue;
        // Analytic critically damped spring, independent of the monitor refresh rate.
        double delta=t.weight-w,v=t.velocity+freq*delta;
-       if(Math.Abs(delta)>.00045||Math.Abs(t.velocity)>.025){
+       if(!settle&&(Math.Abs(delta)>.00045||Math.Abs(t.velocity)>.025)){
          changed=true;t.weight=Math.Max(0,Math.Min(1,w+(delta+v*dt)*fall));t.velocity=(t.velocity-freq*v*dt)*fall;
        }else{t.weight=w;t.velocity=0;}
        sum+=t.weight*(t.grow?size:12);

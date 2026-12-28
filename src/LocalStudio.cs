@@ -183,8 +183,12 @@ public static partial class LocalStudio {
         const string name="马克吐温";
         string marker=Path.Combine(Root,"starter-theme-v2");
         string source=Path.Combine(Files,"index.json");
-        if(File.Exists(marker)||!File.Exists(source))return;
+        if(!File.Exists(source))return;
         string path=SeriesPath(name);
+        if(File.Exists(marker)){
+            UpgradeStarterTray(source,path);
+            return;
+        }
         if(File.Exists(Path.Combine(Root,"starter-theme-v1"))){
             // Never resurrect deleted themes or replace a custom prompt.
             if(File.Exists(path)){
@@ -201,15 +205,19 @@ public static partial class LocalStudio {
             var theme=new DockTheme{Name=name,Style=StarterStyle};
             foreach(var item in map){
                 if(!Editable(item.Key)||Widgets.IsDynamic(item.Key)||!File.Exists(AssetPath(item.Value)))continue;
-                var group=index.Lookup(item.Key);
-                string label=group!=null?group.Item.Name:item.Key.StartsWith("file:")?Path.GetFileNameWithoutExtension(item.Key.Substring(5)):item.Key;
-                theme.Icons.Add(new DockDesign{Key=item.Key,Title=label,Asset=item.Value});
+                theme.Icons.Add(StarterDesign(item.Key,item.Value));
             }
             if(theme.Icons.Count==0)return;
             SaveSeries(theme);
         }
         // Remember an intentional later rename or deletion across upgrades.
         Write(marker,Utf8.GetBytes(name));
+        UpgradeStarterTray(source,path);
+    }
+    static DockDesign StarterDesign(string key,string asset){
+        var group=index.Lookup(key);
+        string label=group!=null?group.Item.Name:key.StartsWith("file:")?Path.GetFileNameWithoutExtension(key.Substring(5)):key;
+        return new DockDesign{Key=key,Title=label,Asset=asset};
     }
     public static void Archive(DockTheme theme){
         string file=SeriesPath(theme.Name);

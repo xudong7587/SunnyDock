@@ -363,7 +363,7 @@ public partial class Settings:Window {
        else if(art!=null)icon=AppArtwork.WidgetTheme(art,34);
        else if(id=="clock"||id=="date")icon=Face(id=="date",id=="date"?Looks.data.date:Looks.data.clock,34);
        else if(entry!=null&&entry.Icon!=null)icon=AppArtwork.TrayGlyph(entry.PopupImage??entry.Icon,34,B(Ink));
-       else icon=AppArtwork.WidgetGlyph(id,29,B(Ink));
+       else icon=AppArtwork.WidgetGlyph(id,29,Skin.Brush(Ink));
        icon.HorizontalAlignment=HorizontalAlignment.Center;icon.Opacity=enabled?1:.45;
        layout.Children.Add(new Grid{Height=36,Children={icon}});
        var label=T(Widgets.Name(id),12,chosen?Blue:Ink,chosen);
@@ -396,7 +396,8 @@ public partial class Settings:Window {
     var choices=Row();
     foreach(bool themed in new[]{false,true}){
        bool active=follow==themed;
-       string caption=themed?"跟随主题":Widgets.IsDynamic(key)?"默认动态":"默认图标";
+       string caption=themed?"跟随主题":Widgets.IsDynamic(key)?"默认动态":
+           (key=="up"||key=="control")?"默认玻璃":"默认图标";
        var label=T(caption,12.5,active?Blue:Mute,true);label.HorizontalAlignment=HorizontalAlignment.Center;
        var mode=Skin.Hit(label,delegate{
           if(!active){Looks.data.widgetThemes[key]=themed;Looks.Update();Open(2,null);}
@@ -408,6 +409,7 @@ public partial class Settings:Window {
     string note=follow?(available?(Widgets.IsDynamic(key)?"当前使用静态主题图标。选择默认动态可恢复实时显示。":"主题图标铺满圆角底板，随主题切换。"):
        "主题中没有匹配的图标，暂用默认样式。可单独选取一枚。"):
        Widgets.IsDynamic(key)?"使用实时数据。切换到主题图标后，将显示静态图片。":
+       (key=="up"||key=="control")?"玻璃按钮随分隔线切换浅色或深色图形，可在「外观」中设置。":
        "单色图标与分隔线同色，可在「外观」中设置自动、黑色或白色。";
     var hint=T(note,12,Mute);hint.Margin=new Thickness(0,8,0,0);prefs.Children.Add(hint);
     content.Children.Add(Card(prefs));

@@ -9,6 +9,35 @@ using System.Windows.Media;
 using System.Windows.Threading;
 
 public partial class Settings {
+    internal static void RenderGlassPair(){
+        var saved=Looks.data;
+        var stack=new StackPanel{Width=560,Height=256};
+        try{
+            foreach(bool white in new[]{false,true}){
+                Looks.data=Looks.NewDesign();
+                Looks.data.whiteDivider=white;
+                var scene=new Grid{Height=128,Background=white?
+                    new LinearGradientBrush(Color.FromRgb(49,86,145),Color.FromRgb(21,26,55),24):
+                    new LinearGradientBrush(Color.FromRgb(209,234,250),Color.FromRgb(145,165,207),24)};
+                var row=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
+                var plate=new GlassPlate(23,true){Width=508,Height=102,Child=row,
+                    Background=Brushes.Transparent,BorderBrush=Glass.Rim(Looks.Now),FilmOpacity=Glass.Film(Looks.Now,0)};
+                var ink=new WidgetInk(plate);
+                ink.MakeDivider(1);
+                foreach(var id in new[]{"up","control","cw","clock","date"}){
+                    var widget=Widgets.Create(id,78,ink,true);
+                    widget.Margin=new Thickness(9,0,9,0);
+                    widget.VerticalAlignment=VerticalAlignment.Center;
+                    row.Children.Add(widget);
+                }
+                ink.Refresh();
+                new WidgetMaterial().Apply(plate,row.Children.OfType<GlassPlate>(),78d/40);
+                scene.Children.Add(plate);stack.Children.Add(scene);
+            }
+            stack.Measure(new Size(560,256));stack.Arrange(new Rect(0,0,560,256));stack.UpdateLayout();
+            DockChecks.Save(stack,560,256,"glass-pair.png");
+        }finally{Looks.data=saved;}
+    }
     static FrameworkElement WidgetControl(DependencyObject root,string name){
         var control=root as FrameworkElement;
         if(control!=null&&AutomationProperties.GetName(control)==name)return control;

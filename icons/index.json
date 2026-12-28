@@ -10,7 +10,7 @@
   "shell:appsfolder\\microsoft.windows.shell.rundialog": "sunny-83406345c3c21e4efbaee93f78b7ba2b7c587caed491bb57e72c90e29f82ee10.png",
   "file:timuninst.exe": "sunny-4aed22f9a997e103be8885b753955a9cfbe9cf7dfcad148332dd6a8da63ab253.png",
   "file:oemdrv.exe": "sunny-c019b5d484639638ddcd881a3a2a389008ffb50ba51439def8e0adc43889815f.png",
-  "tray:gameviewer": "sunny-d28fbd7e9dbf19caca1c36e5788af12cede05038d1649e4354e5e757ac68ed0a.png",
+  "tray:gameviewer": "sunny-09adf6c4036a281d37ba2b8193daf1f3d8ccc990137a3912ca23109e78660050.png",
   "shell:appsfolder\\microsoft.screensketch_8wekyb3d8bbwe!app": "sunny-760f2f3cabfce6132506b2690c9db2481a9305a104bc44f9ab89f7e67d4962cc.png",
   "start:entry:328aabd317b6dae740203279cc7c925b13ab692661a1f999df6466a3879529ad": "sunny-0f59959e21db4b3ee57393c789006431d7bc16c87b13a663815d87a50c3d327d.png",
   "tray:homeroute": "sunny-f0ae2427a9a79955cd0df2fb4617128637cc26bbd3a0420856e74c892a29a286.png",
@@ -261,5 +261,8 @@
   "shell:appsfolder\\{7c5a40ef-a0fb-4bfc-874a-c0f2e0b9fa8e}\\xesclient\\xes_literacy_client\\学而思网校.url": "sunny-2c04aa36465db8ca539da23446d1e4f66a9c6ea7556cbe5079e2f0fb3c3c68fe.png",
   "shell:appsfolder\\::{20d04fe0-3aea-1069-a2d8-08002b30309d}": "sunny-398b876f75eee822fbe76ef9e634ea97e600a48d05667894485fdb96471b04eb.png",
   "file:python-3.11.9-amd64.exe": "sunny-ca92823ead908576922c2b953933b507f0559bdd3c7e1ee58085aa742d877ab9.png",
-  "file:onedrive.app.exe": "sunny-652c2d3a361ee3424de24643c82d5068d4187e709977fd609a3f26095d9bf6ae.png"
+  "file:onedrive.app.exe": "sunny-652c2d3a361ee3424de24643c82d5068d4187e709977fd609a3f26095d9bf6ae.png",
+  "tray:nvdisplay.container:d36b22a6995e434083393de08c6840df": "sunny-cb47afb279f788ed39625ca080f1dfc1f82398f6d23e2df87a40e5225177a345.png",
+  "tray:nvcontainer": "sunny-5e874c547dcdc0e8adb144b5d8a53aa7cea6e4d9deab7cac14f974d24b4f188b.png",
+  "tray:nvdisplay.container:1051": "sunny-283c60e4a411f927ab6e3deec18ab3b51004423d574bfbe93225bead90ed087b.png"
 }

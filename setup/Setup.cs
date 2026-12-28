@@ -7,7 +7,7 @@ using System.Windows.Forms;
 using System.Threading;
 using System.Security.Principal;
 [assembly:AssemblyTitle("SunnyDock Setup")]
-[assembly:AssemblyVersion("1.1.26.0")]
+[assembly:AssemblyVersion("1.1.27.0")]
 [assembly:AssemblyCompany("xudong7587")]
 class Setup {
  static string Folder(Environment.SpecialFolder f){return Environment.GetFolderPath(f);}
@@ -87,7 +87,7 @@ class Setup {
        bool installOnly=args.Length==1&&args[0]=="/updateOnly";
        bool update=installOnly||(args.Length==1&&args[0]=="/update");
        if(update&&!File.Exists(exe))return 3;
-       if(!update&&MessageBox.Show("安装 SunnyDock 和配套图标，并为当前用户设置登录时启动？\n\n将使用 Windows 任务计划程序加快启动，若不可用则使用启动文件夹。\n运行时会隐藏 Dock 所在屏幕的系统任务栏，单按 Win 键开关 SunnyDock 开始菜单。按 Ctrl + Alt + F12 可退出并恢复。\n如已安装，请先保存工作并退出旧版。","SunnyDock 1.1.26",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return 0;
+       if(!update&&MessageBox.Show("安装 SunnyDock 和配套图标，并为当前用户设置登录时启动？\n\n将使用 Windows 任务计划程序加快启动，若不可用则使用启动文件夹。\n运行时会隐藏 Dock 所在屏幕的系统任务栏，单按 Win 键开关 SunnyDock 开始菜单。按 Ctrl + Alt + F12 可退出并恢复。\n如已安装，请先保存工作并退出旧版。","SunnyDock 1.1.27",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return 0;
        foreach(var p in Process.GetProcessesByName("SunnyDock"))if(!p.HasExited)throw new Exception("请先退出正在运行的 SunnyDock，再重试。");
        Extract(dir,Path.Combine(local,"SunnyDock"));
        string menu=Path.Combine(Folder(Environment.SpecialFolder.Programs),"SunnyDock");
