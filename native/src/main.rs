@@ -1,0 +1,1014 @@
+#![windows_subsystem = "windows"]
+mod apps;
+mod frame;
+mod layout;
+mod menu;
+mod preview;
+mod render;
+mod shell;
+mod start;
+use apps::App;
+use layout::*;
+use serde_json::Value;
+use shell::*;
+use std::{
+    env, fs,
+    mem::{size_of, zeroed},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    ptr::{null, null_mut},
+    sync::{mpsc, Arc},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime, Threading::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+};
+
+#[derive(Clone, Default)]
+pub struct Tile {
+    pub key: String,
+    pub art: Option<PathBuf>,
+    pub fallback: Option<Arc<Vec<u8>>>,
+    pub label: String,
+    pub running: bool,
+    pub active: bool,
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+}
+#[derive(Clone, Default)]
+pub struct Prefs {
+    pub white: bool,
+    pub mode: i32,
+    pub opacity: f32,
+    pub highlight: f32,
+    pub shadow: f32,
+    pub radius: f32,
+    pub clock: i32,
+    pub date: i32,
+    pub quota: Option<u8>,
+    pub reset: String,
+    pub divider: Option<f32>,
+    pub frames: bool,
+    pub quota_style: i32,
+    pub widget_radius: f32,
+    pub widget_opacity: f32,
+    pub widget_shadow: f32,
+    pub widget_highlight: f32,
+}
+fn wide(v: &str) -> Vec<u16> {
+    v.encode_utf16().chain(Some(0)).collect()
+}
+fn local_now() -> chrono::DateTime<chrono::Utc> {
+    use chrono::TimeZone;
+    let mut t: SYSTEMTIME = unsafe { zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    chrono::Utc
+        .with_ymd_and_hms(
+            t.wYear as i32,
+            t.wMonth as _,
+            t.wDay as _,
+            t.wHour as _,
+            t.wMinute as _,
+            t.wSecond as _,
+        )
+        .single()
+        .unwrap_or_default()
+}
+fn json(path: PathBuf) -> Option<Value> {
+    serde_json::from_str(
+        fs::read_to_string(path)
+            .ok()?
+            .trim_start_matches('\u{feff}'),
+    )
+    .ok()
+}
+fn tools() -> Command {
+    let mut c = Command::new(
+        env::current_exe()
+            .unwrap()
+            .with_file_name("SunnyDock.Tools.exe"),
+    );
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
+fn profile() -> PathBuf {
+    PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("SunnyDock")
+}
+
+struct View {
+    s: Screen,
+    h: HWND,
+    layout: Layout,
+    surf: Surface,
+    r: render::Renderer,
+    spacer: Spacer,
+    hidden: bool,
+    hover: Option<i32>,
+    moving: bool,
+    dirty: bool,
+    last: Instant,
+    hz: u32,
+}
+impl View {
+    unsafe fn new(s: Screen, m: &Model) -> Option<Self> {
+        let layout = Layout::new(m, &s);
+        let surf = Surface::new(layout.w, layout.h)?;
+        let h = window(false);
+        if h.is_null() {
+            return None;
+        }
+        Some(Self {
+            hz: frame::refresh(&s),
+            s,
+            h,
+            layout,
+            surf,
+            r: render::Renderer::new(),
+            spacer: Spacer::default(),
+            hidden: true,
+            hover: None,
+            moving: false,
+            dirty: true,
+            last: Instant::now(),
+        })
+    }
+    unsafe fn update(&mut self, m: &Model) -> bool {
+        let mut l = Layout::new(m, &self.s);
+        if l.w != self.surf.w || l.h != self.surf.h {
+            let Some(s) = Surface::new(l.w, l.h) else {
+                return false;
+            };
+            self.surf = s;
+        }
+        l.inherit(&self.layout, self.hover);
+        self.layout = l;
+        self.dirty = true;
+        true
+    }
+    unsafe fn draw(&mut self, smoke: bool) -> bool {
+        let l = &self.layout;
+        let frame = self
+            .r
+            .paint(l.w as _, l.h as _, l.board, &l.tiles, &l.prefs);
+        self.dirty = false;
+        if smoke && !self.hidden {
+            return true;
+        }
+        self.surf.submit(self.h, l.x, l.y, frame)
+    }
+    unsafe fn tick(
+        &mut self,
+        p: POINT,
+        now: Instant,
+        second: bool,
+        day: bool,
+        smoke: bool,
+    ) -> bool {
+        if self.hidden && !smoke {
+            return true;
+        }
+        let l = &mut self.layout;
+        let over = if !smoke && l.hit(p).is_some() {
+            Some(p.x)
+        } else {
+            None
+        };
+        if over != self.hover || self.moving {
+            self.moving = l.step(
+                over,
+                now.duration_since(self.last)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.032),
+            );
+            self.hover = over;
+            self.dirty = true;
+        }
+        self.last = now;
+        if second
+            && l.tiles
+                .iter()
+                .any(|t| t.key == "clock" || (day && t.key == "date"))
+        {
+            self.dirty = true
+        }
+        !self.dirty || self.draw(smoke)
+    }
+    unsafe fn reveal(&mut self) {
+        let full = self.s.full_screen();
+        if self.hidden != full {
+            self.hidden = full;
+            if full {
+                ShowWindow(self.h, SW_HIDE);
+            } else {
+                self.dirty = true;
+                SetWindowPos(
+                    self.h,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        self.spacer.reserve(&self.s, self.layout.height);
+    }
+    fn snapshot(&mut self) {
+        let l = &self.layout;
+        let bytes = self
+            .r
+            .paint(l.w as _, l.h as _, l.board, &l.tiles, &l.prefs);
+        let mut rgba = bytes.to_vec();
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+            let a = pixel[3] as u32;
+            if a > 0 {
+                for c in &mut pixel[..3] {
+                    *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        if let Ok(f) = fs::File::create(
+            env::current_exe()
+                .unwrap()
+                .with_file_name("native-preview.png"),
+        ) {
+            let mut encoder = png::Encoder::new(f, l.w as u32, l.h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            if let Ok(mut w) = encoder.write_header() {
+                let _ = w.write_image_data(&rgba);
+            }
+        }
+    }
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.h);
+        }
+    }
+}
+
+fn running(c: &mut Option<Child>) -> bool {
+    if let Some(child) = c.as_mut() {
+        if let Ok(None) = child.try_wait() {
+            return true;
+        }
+    }
+    *c = None;
+    false
+}
+#[derive(Default)]
+struct Panels {
+    start: menu::Menu,
+    popup: Option<Child>,
+    kind: String,
+    pending: Option<Instant>,
+    editor: Option<Child>,
+    quota: Option<Child>,
+    tray: Option<Child>,
+}
+unsafe extern "system" fn activate_panel(h: HWND, l: LPARAM) -> BOOL {
+    let mut pid = 0;
+    GetWindowThreadProcessId(h, &mut pid);
+    if pid == l as u32
+        && IsWindowVisible(h) != 0
+        && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW == 0
+    {
+        if IsIconic(h) != 0 {
+            ShowWindowAsync(h, SW_RESTORE);
+        }
+        SetForegroundWindow(h);
+        return 0;
+    }
+    1
+}
+impl Panels {
+    fn open(&mut self, kind: &str, v: &View, i: usize) {
+        if kind == "start" {
+            self.start.toggle(v);
+            return;
+        }
+        let editor = matches!(kind, "settings" | "studio" | "quota");
+        let c = if editor {
+            &mut self.editor
+        } else {
+            &mut self.popup
+        };
+        if running(c) && !editor {
+            if let Some(child) = c {
+                unsafe {
+                    let ev = OpenEventW(
+                        EVENT_MODIFY_STATE,
+                        0,
+                        wide(&format!("Local\\SunnyDock.Native.Dismiss.{}", child.id())).as_ptr(),
+                    );
+                    if !ev.is_null() {
+                        SetEvent(ev);
+                        CloseHandle(ev);
+                        if self.kind == kind {
+                            return;
+                        }
+                    } else if self.kind == kind
+                        && self
+                            .pending
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(480))
+                    {
+                        return;
+                    }
+                }
+            }
+        } else if running(c) {
+            if let Some(child) = c {
+                unsafe {
+                    AllowSetForegroundWindow(child.id());
+                    let ev = OpenEventW(
+                        EVENT_MODIFY_STATE,
+                        0,
+                        wide(&format!(
+                            "Local\\SunnyDock.Native.Tab.{}.{}",
+                            child.id(),
+                            kind
+                        ))
+                        .as_ptr(),
+                    );
+                    if !ev.is_null() {
+                        SetEvent(ev);
+                        CloseHandle(ev);
+                    } else {
+                        EnumWindows(Some(activate_panel), child.id() as _);
+                    }
+                }
+            }
+            return;
+        }
+        if !editor {
+            self.kind = kind.into();
+            self.pending = Some(Instant::now());
+        }
+        let l = &v.layout;
+        *c = tools()
+            .args([
+                "/nativePanel",
+                kind,
+                &v.s.device,
+                &l.center(i).to_string(),
+                &l.top().to_string(),
+            ])
+            .spawn()
+            .ok();
+        if let Some(child) = c {
+            unsafe {
+                AllowSetForegroundWindow(child.id());
+            }
+        }
+    }
+    fn press(&mut self, m: &Model, v: &View, i: usize, right: bool) {
+        if let Some(a) = m.app(i) {
+            if a.own_settings && a.windows.is_empty() {
+                self.open("settings", v, i);
+            } else {
+                apps::activate(a);
+            }
+            return;
+        }
+        let key = &m.tiles[i].key;
+        let kind = match key.as_str() {
+            "win" => "start",
+            "up" => "tray",
+            "control" => "quick",
+            "cw" => "quota",
+            "clock" | "date" => {
+                unsafe {
+                    keybd_event(VK_LWIN as u8, 0, 0, 0);
+                    keybd_event(b'N', 0, 0, 0);
+                    keybd_event(b'N', 0, KEYEVENTF_KEYUP, 0);
+                    keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
+                }
+                return;
+            }
+            k if k.starts_with("tray:") => {
+                let _ = tools()
+                    .args(["/nativeTrayClick", k, if right { "right" } else { "left" }])
+                    .spawn();
+                return;
+            }
+            _ => return,
+        };
+        self.open(kind, v, i)
+    }
+    unsafe fn menu(&mut self, v: &View, m: &Model, hit: Option<usize>, p: POINT) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let app = hit.and_then(|i| m.app(i));
+        let item = |id: usize, label: &str| {
+            AppendMenuW(menu, MF_STRING, id, wide(label).as_ptr());
+        };
+        if let Some(a) = app {
+            item(1, "打开新窗口");
+            item(
+                2,
+                if a.pinned {
+                    "取消固定"
+                } else {
+                    "固定到 Dock"
+                },
+            );
+            if !a.windows.is_empty() {
+                item(3, "关闭窗口");
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        }
+        item(4, "SunnyDock 设置");
+        item(5, "主题工作室");
+        item(6, "快速设置");
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        item(7, "退出并恢复系统任务栏");
+        SetForegroundWindow(v.h);
+        let action = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            p.x,
+            p.y,
+            0,
+            v.h,
+            null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(v.h, WM_NULL, 0, 0);
+        match action {
+            1 => {
+                if let Some(a) = app {
+                    if a.own_settings {
+                        self.open("settings", v, 0);
+                    } else {
+                        apps::launch(a)
+                    }
+                }
+            }
+            2 => {
+                if let Some(a) = app {
+                    apps::pin(a, &profile())
+                }
+            }
+            3 => {
+                if let Some(&h) =
+                    app.and_then(|a| a.windows.first().filter(|&&h| a.valid_window(h)))
+                {
+                    PostMessageW(h as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+            4 => self.open("settings", v, 0),
+            5 => self.open("studio", v, 0),
+            6 => self.open("quick", v, hit.unwrap_or(0)),
+            7 => PostQuitMessage(0),
+            _ => (),
+        }
+    }
+}
+
+fn initial_config(dir: &Path) -> Value {
+    if let Some(c) = json(dir.join("glass.json")) {
+        return c;
+    }
+    // Match Looks.NewDesign immediately, before the first settings save.
+    let art = json(dir.join("icons/index.json")).unwrap_or_else(|| serde_json::json!({}));
+    serde_json::json!({
+        "mode":0,"scale":163,"iconSize":42,"spacing":8,"bottomGap":4,
+        "primaryOnly":true,"whiteDivider":true,"clock":2,"date":2,"frames":true,
+        "styles":[{"opacity":8,"frost":0,"highlight":33,"shadow":12,"refraction":10,"radius":15},
+                  {"opacity":56,"frost":84,"highlight":52,"shadow":36,"refraction":20,"radius":15},
+                  {"opacity":30,"frost":48,"highlight":68,"shadow":42,"refraction":52,"radius":15}],
+        "widgetThemes":{"up":false,"control":false,"clock":false,"date":false},
+        "rightOrder":["up","control","cw","clock","date"],"art":art,"order":[],
+        "manualWidgetGlass":false,"quotaStyle":0,"hiddenWidgets":[],"pinnedTray":[]
+    })
+}
+fn scan(profile: PathBuf) -> mpsc::Receiver<Model> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut scanner = apps::Scanner::new();
+        let mut c = initial_config(&profile);
+        let mut ink = vec![];
+        loop {
+            if let Some(v) = json(profile.join("glass.json")) {
+                c = v
+            }
+            let apps = scanner.scan(&profile, &c);
+            let mut model = Model::new(&profile, c.clone(), apps);
+            model.contrast(&ink);
+            ink.clone_from(&model.ink);
+            if tx.send(model).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1300));
+        }
+    });
+    rx
+}
+struct Hover {
+    anchor: Option<(usize, usize)>,
+    since: Instant,
+    inside: Instant,
+    shelf: Option<preview::Shelf>,
+    shown: bool,
+}
+impl Hover {
+    fn new() -> Self {
+        Self {
+            anchor: None,
+            since: Instant::now(),
+            inside: Instant::now(),
+            shelf: None,
+            shown: false,
+        }
+    }
+    fn update(&mut self, views: &[View], m: &Model, p: POINT, now: Instant) {
+        if self.shelf.as_ref().is_some_and(|s| s.contains(p.x, p.y)) {
+            self.inside = now;
+            return;
+        }
+        let hit = views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !v.hidden)
+            .find_map(|(n, v)| v.layout.hit(p).map(|i| (n, i)));
+        if hit.is_none()
+            && self.shelf.is_some()
+            && now.duration_since(self.inside) < Duration::from_millis(360)
+        {
+            return;
+        }
+        if self.anchor != hit {
+            *self = Self::new();
+            self.anchor = hit;
+        }
+        if let Some((n, i)) = hit {
+            self.inside = now;
+            if !self.shown && now.duration_since(self.since) >= Duration::from_millis(350) {
+                self.shown = true;
+                if let Some(a) = m.app(i).filter(|a| !a.windows.is_empty()) {
+                    let v = &views[n];
+                    let l = &v.layout;
+                    let top = l.top().min(l.y + l.tiles[i].y as i32);
+                    self.shelf = preview::Shelf::new(
+                        &a.windows
+                            .iter()
+                            .copied()
+                            .filter(|h| a.valid_window(*h))
+                            .collect::<Vec<_>>(),
+                        l.center(i),
+                        top,
+                        v.s.l,
+                        v.s.l + v.s.w,
+                        v.s.dpi,
+                    );
+                }
+            }
+        }
+    }
+}
+struct Recovery {
+    _guard: Option<Child>,
+}
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if self._guard.is_some() {
+            unsafe {
+                bars(std::process::id(), false, false);
+            }
+        }
+    }
+}
+
+unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> bool {
+    if !register() {
+        return false;
+    }
+    let mut recovery = Recovery { _guard: None };
+    let dir = profile();
+    let rx = scan(dir.clone());
+    let mut m = rx
+        .recv_timeout(Duration::from_millis(2200))
+        .unwrap_or_else(|_| Model::new(&dir, initial_config(&dir), vec![]));
+    let mut views: Vec<_> = screens(m.primary)
+        .into_iter()
+        .map(|s| View::new(s, &m))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    if views.is_empty() || views.iter_mut().any(|v| !v.draw(smoke)) {
+        return false;
+    }
+    if smoke {
+        views[0].snapshot();
+    } else {
+        recovery._guard = guard();
+        if recovery._guard.is_none() {
+            return false;
+        }
+        start::install();
+        if RegisterHotKey(
+            null_mut(),
+            1,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            VK_F12 as u32,
+        ) == 0
+        {
+            return false;
+        }
+        for v in &mut views {
+            v.reveal();
+        }
+
+        bars(std::process::id(), true, m.primary);
+    }
+    let mut msg: MSG = zeroed();
+    let mut point: POINT = zeroed();
+    let began = Instant::now();
+    let mut second = local_now().timestamp();
+    let mut next_check = began;
+    let mut next_quota = began + Duration::from_secs(4);
+    let mut next_tray = began + Duration::from_secs(1);
+    let mut hover = Hover::new();
+    let mut press: Option<(usize, usize, POINT)> = None;
+    let mut panels = Panels::default();
+    let mut fast = false;
+    let Some(mut ticker) = frame::Clock::new() else {
+        return false;
+    };
+    loop {
+        if !ticker.next(&mut msg) {
+            return false;
+        }
+        if msg.message == WM_QUIT {
+            return true;
+        }
+        let now = Instant::now();
+        if !smoke && (msg.message == WM_HOTKEY || WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+        GetCursorPos(&mut point);
+        let p = if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message) {
+            msg.pt
+        } else {
+            point
+        };
+        if msg.message == WM_APP + 21 && !smoke {
+            let target = views
+                .iter()
+                .find(|v| !v.hidden && v.layout.hit(p).is_some())
+                .or_else(|| views.iter().find(|v| !v.hidden));
+            if let Some(v) = target {
+                panels.open("start", v, 0);
+            }
+            continue;
+        }
+        if msg.message == 0x02a3 && !fast {
+            if !ticker.arm(None) {
+                return false;
+            }
+            fast = true;
+        }
+        if msg.message == WM_APP + 17 {
+            next_check = now;
+        }
+        if msg.message == WM_APP + 22 {
+            if press.is_some_and(|(n, _, _)| views[n].h != GetCapture()) {
+                press = None;
+            }
+            if smoke && now.duration_since(began).as_secs() >= 15 {
+                break;
+            }
+            if !smoke && WaitForSingleObject(start, 0) == WAIT_OBJECT_0 {
+                panels.open("start", &views[0], 0);
+            }
+            if !smoke && WaitForSingleObject(settings, 0) == WAIT_OBJECT_0 {
+                panels.open("settings", &views[0], 0);
+            }
+            if press.is_none() {
+                if let Ok(new) = rx.try_recv() {
+                    if !new.same(&m) {
+                        if m.apps.len() != new.apps.len()
+                            || m.apps.iter().zip(&new.apps).any(|(a, b)| {
+                                a.key != b.key
+                                    || a.windows != b.windows
+                                    || a.window_owners != b.window_owners
+                            })
+                        {
+                            hover = Hover::new();
+                        }
+                        if m.primary != new.primary {
+                            next_check = now
+                        }
+                        if m.config["codexBound"] != new.config["codexBound"] {
+                            next_quota = now;
+                        }
+                        m = new;
+                        for v in &mut views {
+                            if !v.update(&m) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            if !smoke && now >= next_check {
+                next_check = now + Duration::from_millis(850);
+                if !running(&mut recovery._guard) {
+                    bars(std::process::id(), false, false);
+                    return false;
+                }
+                let displays = screens(m.primary);
+                if !displays.is_empty() && displays.iter().ne(views.iter().map(|v| &v.s)) {
+                    let next: Vec<_> = displays
+                        .into_iter()
+                        .map(|s| View::new(s, &m))
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default();
+                    if next.is_empty() {
+                        return false;
+                    }
+                    views = next;
+                    hover = Hover::new();
+                    press = None;
+                    for v in &mut views {
+                        if !v.draw(false) {
+                            return false;
+                        }
+                    }
+                }
+                for v in &mut views {
+                    v.reveal();
+                }
+                start::ENABLED.store(
+                    views.iter().any(|v| !v.hidden) && panels.start.available(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                bars(std::process::id(), true, m.primary);
+                panels.start.maintain(&views[0]);
+                if now >= next_quota
+                    && m.config["codexBound"] == true
+                    && m.tiles.iter().any(|t| t.key == "cw")
+                    && !running(&mut panels.quota)
+                {
+                    panels.quota = tools().arg("/nativeQuota").spawn().ok();
+                    next_quota = now + Duration::from_secs(300);
+                }
+                if now >= next_tray && !running(&mut panels.tray) {
+                    panels.tray = tools().arg("/nativeTray").spawn().ok();
+                    next_tray = now + Duration::from_secs(45);
+                }
+            }
+            if smoke && now.duration_since(began).as_secs() < 4 {
+                for v in &mut views {
+                    let l = &mut v.layout;
+                    l.step(
+                        Some(
+                            l.x + (now.duration_since(began).as_secs_f32() % 1. * l.w as f32)
+                                as i32,
+                        ),
+                        0.016,
+                    );
+                    v.moving = true;
+                }
+            }
+            let t = local_now().timestamp();
+            let changed = t != second;
+            let day = t.div_euclid(86400) != second.div_euclid(86400);
+            second = t;
+            for v in &mut views {
+                if !v.tick(p, now, changed, day, smoke) {
+                    return false;
+                }
+            }
+            if !smoke && press.is_none() {
+                hover.update(&views, &m, p, now)
+            }
+            let rate = views.iter().filter(|v| v.moving).map(|v| v.hz).max();
+            fast = rate.is_some();
+            let period = rate.map_or(Duration::from_millis(145), |hz| {
+                Duration::from_secs_f64(1. / hz as f64)
+            });
+            if !ticker.arm(Some(period)) {
+                return false;
+            }
+            continue;
+        }
+        if !smoke && (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message) {
+            if let Some(shelf) = &hover.shelf {
+                if shelf.contains(p.x, p.y) {
+                    if matches!(msg.message, WM_LBUTTONUP | WM_MBUTTONUP) {
+                        shelf.click(p.x, p.y, msg.message == WM_MBUTTONUP);
+                        hover = Hover::new();
+                    }
+                    continue;
+                }
+            }
+            if let Some(n) = views.iter().position(|v| v.h == msg.hwnd) {
+                let v = &mut views[n];
+                let hit = v.layout.hit(p);
+                if msg.message == WM_RBUTTONDOWN
+                    || msg.message == WM_MBUTTONDOWN
+                    || msg.message == WM_LBUTTONDOWN && hit != Some(0)
+                {
+                    panels.start.dismiss();
+                }
+                match msg.message {
+                    WM_MOUSEMOVE => {
+                        let mut leave = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: v.h,
+                            dwHoverTime: 0,
+                        };
+                        TrackMouseEvent(&mut leave);
+                        if !fast {
+                            if !ticker.arm(None) {
+                                return false;
+                            }
+                            fast = true;
+                        }
+                    }
+                    WM_LBUTTONDOWN => {
+                        hover = Hover::new();
+                        if let Some(i) = hit {
+                            press = Some((n, i, p));
+                            SetCapture(v.h);
+                        }
+                    }
+                    WM_LBUTTONUP => {
+                        ReleaseCapture();
+                        if let (Some((k, i, down)), Some(j)) = (press.take(), hit) {
+                            if k == n
+                                && i == j
+                                && (p.x - down.x).abs() < 12
+                                && (p.y - down.y).abs() < 12
+                            {
+                                panels.press(&m, v, i, false);
+                            } else if k == n && i != j && m.app(i).is_some() && m.app(j).is_some() {
+                                apps::move_app(&m.apps, i - 1, j - 1, &dir);
+                            }
+                        }
+                    }
+                    WM_MBUTTONUP => {
+                        if let Some(app) = hit.and_then(|i| m.app(i)) {
+                            if app.own_settings {
+                                panels.open("settings", v, 0);
+                            } else {
+                                apps::launch(app)
+                            }
+                        }
+                    }
+                    WM_RBUTTONUP => {
+                        hover = Hover::new();
+                        match hit {
+                            Some(i) if m.tiles[i].key.starts_with("tray:") => {
+                                panels.press(&m, v, i, true)
+                            }
+                            _ => panels.menu(v, &m, hit, p),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        if press.is_some() && GetCapture().is_null() {
+            press = None;
+        }
+    }
+    true
+}
+fn main() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let mode = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        match mode.as_str() {
+            "/watch" => {
+                if let Some(pid) = args.get(1).and_then(|s| s.parse().ok()) {
+                    watch(pid);
+                }
+                return;
+            }
+            "/exit" | "/restore" => {
+                let e = OpenEventW(EVENT_MODIFY_STATE, 0, STOP);
+                if !e.is_null() {
+                    SetEvent(e);
+                    CloseHandle(e);
+                }
+                if mode == "/restore" || e.is_null() {
+                    bars(0, false, false);
+                }
+                return;
+            }
+            "/applytheme" => {
+                let status = tools().args(&args).status();
+                std::process::exit(status.ok().and_then(|s| s.code()).unwrap_or(1))
+            }
+            "/bench" => {
+                if !frame::bench() {
+                    std::process::exit(6)
+                }
+                return;
+            }
+            "/guard-test" => {
+                let Some(mut child) = guard() else {
+                    std::process::exit(4)
+                };
+                std::thread::sleep(Duration::from_millis(550));
+                if !matches!(child.try_wait(), Ok(None)) {
+                    std::process::exit(5)
+                }
+                return;
+            }
+            "/smoke" => {
+                if !run(true, null_mut(), null_mut(), null_mut()) {
+                    std::process::exit(3)
+                }
+                return;
+            }
+            _ => (),
+        }
+        let mutex = CreateMutexW(null(), 1, windows_sys::w!("Local\\SunnyDock.Main.2026"));
+        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            if mode == "/start" || mode == "/settings" || mode.is_empty() {
+                let e = OpenEventW(
+                    EVENT_MODIFY_STATE,
+                    0,
+                    if mode == "/start" { START } else { SETTINGS },
+                );
+                if !e.is_null() {
+                    SetEvent(e);
+                    CloseHandle(e);
+                }
+            }
+            return;
+        }
+        let stop = CreateEventW(null(), 0, 0, STOP);
+        let start = CreateEventW(null(), 0, (mode == "/start") as _, START);
+        let settings = CreateEventW(null(), 0, (mode == "/settings") as _, SETTINGS);
+        let ok = !start.is_null()
+            && !stop.is_null()
+            && !settings.is_null()
+            && run(false, stop, start, settings);
+        CloseHandle(settings);
+        CloseHandle(stop);
+        CloseHandle(start);
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        if !ok {
+            std::process::exit(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    #[test]
+    fn new_install_preserves_bundled_art_on_first_reorder() {
+        let root = std::env::temp_dir().join(format!("SunnyDockFirstRun-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("icons")).unwrap();
+        fs::write(root.join("icons/index.json"), r#"{"win":"example.png"}"#).unwrap();
+        let apps = vec![
+            App {
+                key: "a".into(),
+                ..Default::default()
+            },
+            App {
+                key: "b".into(),
+                ..Default::default()
+            },
+        ];
+        let m = Model::new(&root, initial_config(&root), apps);
+        assert_eq!(
+            (m.primary, m.icon, m.pitch, m.gap, m.scale),
+            (true, 42., 50., 4., 1.63)
+        );
+        assert_eq!(m.tiles[0].art, Some(root.join("icons/example.png")));
+        assert_eq!(m.tiles[3].key, "up");
+        apps::move_app(&m.apps, 0, 1, &root);
+        let saved = initial_config(&root);
+        assert_eq!(saved["art"]["win"], "example.png");
+        assert_eq!(saved["order"][0], "b");
+        fs::remove_file(root.join("icons/index.json")).unwrap();
+        fs::remove_file(root.join("glass.json")).unwrap();
+        fs::remove_dir(root.join("icons")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}

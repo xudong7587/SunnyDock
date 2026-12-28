@@ -192,6 +192,7 @@ public partial class Settings {
         var names=new[]{"玻璃","深色","浅色"};
         var header=new DockPanel{Margin=new Thickness(3,6,2,12)};
         Right(header,Button("打开开始菜单",delegate{
+            if(Shell.NativeMode){NativeTools.OpenStart();return;}
             var dock=Shell.views.FirstOrDefault(v=>v.IsVisible);
             if(dock!=null)dock.ToggleStart();
         },false,"\uE8A7"));

@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 using Screen=System.Windows.Forms.Screen;
 using Forms=System.Windows.Forms;
 using System.Text;
-[assembly:System.Reflection.AssemblyVersion("1.1.27.0")]
+[assembly:System.Reflection.AssemblyVersion("1.2.0.0")]
 [assembly:System.Reflection.AssemblyTitle("SunnyDock")]
 [assembly:System.Reflection.AssemblyCompany("xudong7587")]
 
@@ -63,7 +63,7 @@ public static class Shell {
    }
  }
  public static void Bars(bool visible){
-   if(StudioTesting)return;
+   if(StudioTesting||NativeMode)return;
    SetBars("Shell_TrayWnd",visible);
    if(visible||(!Looks.data.primaryOnly&&views.Count==screenCount))
       SetBars(secondaryBar,visible);
@@ -76,8 +76,9 @@ public static class Shell {
  public static void Borrow(int duration){ release=DateTime.UtcNow.AddMilliseconds(duration);Bars(true); }
  public static void InitWindow(Window w,bool main){
     var handle=new WindowInteropHelper(w).Handle;
-    SetWindowLongW(handle,-20,GetWindowLongW(handle,-20)|0x08000080);
-    if(main&&!StudioTesting){
+    int flags=NativeMode?(w is Dock?0x080000A0:0x80):0x08000080;
+    SetWindowLongW(handle,-20,GetWindowLongW(handle,-20)|flags);
+    if(main&&!StudioTesting&&!NativeMode){
       RegisterHotKey(handle,11,0x4003,0x7B);
       HwndSource.FromHwnd(handle).AddHook(delegate(IntPtr h,int m,IntPtr wp,IntPtr lp,ref bool hit){
        if(m==0x312&&wp.ToInt32()==11){hit=true;Later(5,Quit);}
@@ -92,6 +93,7 @@ public static class Shell {
     ? Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"test-data","studio-"+Guid.NewGuid().ToString("N"))
     : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"SunnyDock");
  public static string Exe=Process.GetCurrentProcess().MainModule.FileName;
+ internal static bool NativeMode;
  static EventWaitHandle stop;
  static EventWaitHandle showMenu;
  static Mutex mutex;
@@ -104,7 +106,7 @@ public static class Shell {
  public static void Quit(){if(closing)return;closing=true;Bars(true);Application.Current.Shutdown();}
  static int lastCatalog=-1,lastPrograms,lastLooks,lastHidden;
  static List<TrayItem> lastTray;
- public static void Refresh(){RefreshApps(false);}
+ public static void Refresh(){if(!NativeMode)RefreshApps(false);}
  static void RefreshApps(bool periodic){
    DockApps.Scan(delegate(List<DockApp> found){
       if(closing)return;
@@ -212,6 +214,7 @@ public static class Shell {
  }
  [STAThread] public static void Main(string[] args){
    if(StudioTesting){Environment.ExitCode=StudioTest.Run();return;}
+   if(NativeTools.Dispatch(args))return;
    string themeId;
    if(!ThemeActivation.Parse(args,out themeId)){Environment.ExitCode=2;return;}
    var startup=Stopwatch.StartNew();
@@ -357,7 +360,7 @@ public partial class Looks {
  public static Finish Now {get{return data.styles[data.mode];}}
  static string path=Path.Combine(Shell.Dir,"glass.json");
  internal const string PreviousChevron="sunny-482b1250f80a317131f606e79b6fd62ac33225eb6a8d80137470d3bccc5578ad.png";
- internal static void LoadBundledIcons(){
+ internal static void LoadBundledIcons(bool persist=true){
     string original;
     bool fresh=!File.Exists(path);
     // Keep user-assigned and explicitly cleared icons intact on upgrade.
@@ -367,7 +370,7 @@ public partial class Looks {
        var starter=Path.Combine(directory,"index.json");
        if(!File.Exists(starter))return;
        var bundle=new JavaScriptSerializer().Deserialize<Dictionary<string,string>>(File.ReadAllText(starter));
-       if(fresh){data.art=bundle;Save();return;}
+       if(fresh){data.art=bundle;if(persist)Save();return;}
        string arrow;
        if(bundle.TryGetValue("up",out arrow)&&File.Exists(Path.Combine(directory,arrow)))data.art["up"]=arrow;
     }catch(Exception e){Shell.Log("Icon bundle: "+e.GetType().Name);}
@@ -391,6 +394,7 @@ public partial class Looks {
  }
  public static void Save(){
     try{
+      if(Shell.NativeMode){LocalStudio.SaveProfile();return;}
       var next=path+".tmp";
       File.WriteAllText(next,new JavaScriptSerializer().Serialize(data));
       if(File.Exists(path))File.Replace(next,path,null);else File.Move(next,path);

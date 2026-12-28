@@ -11,6 +11,9 @@ public static class IconStore {
  // every full-size master after opening Start. Reuse large scratch buffers.
  internal const int CatalogEdge=192;
  const int DisplayEdge=192,Capacity=256;
+ // Start's 66-68 DIP tiles use a smaller display copy. The workshop keeps
+ // its normal full quality and no master files are rewritten.
+ internal static int OriginalEdge {get{return NativeTools.ResidentStart?128:CatalogEdge;}}
  [ThreadStatic] static byte[] displayPixels;
  static readonly char[] invalidName=Path.GetInvalidFileNameChars();
  static readonly Dictionary<string,BitmapSource> images=new Dictionary<string,BitmapSource>();
@@ -18,7 +21,7 @@ public static class IconStore {
  static readonly HashSet<string> pending=new HashSet<string>();
  static string Store {get{return Path.Combine(Shell.Dir,"icons");}}
  public static BitmapSource Decode(string path){return Decode(path,512,false);}
- internal static BitmapSource DecodeCatalog(string path){return Decode(path,CatalogEdge,false);}
+ internal static BitmapSource DecodeCatalog(string path){return Decode(path,OriginalEdge,false);}
  static BitmapSource Decode(string path,int edge,bool display){
     using(var s=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)){
        if(s.Length>32*1024*1024)throw new Exception("请选用小于 32 MB 的图标");
@@ -56,7 +59,7 @@ public static class IconStore {
     // Never hold this lock during I/O. A visible icon can overtake a queue
     // of offscreen ones without waiting for the preload pass to finish.
     try{
-       var decoded=Decode(Path.Combine(Store,name),DisplayEdge,true);
+       var decoded=Decode(Path.Combine(Store,name),NativeTools.ResidentStart?144:DisplayEdge,true);
        if(decoded==null)return null;
        lock(images){
           if(images.TryGetValue(name,out src))return src;

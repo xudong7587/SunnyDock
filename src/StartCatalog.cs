@@ -67,8 +67,9 @@ public static class StartCatalog {
     static BitmapSource Pixels(BitmapSource src){
         int w=src.PixelWidth,h=src.PixelHeight;
         if(w<1||h<1||w>512||h>512)return null;
-        if(Math.Max(w,h)>IconStore.CatalogEdge){
-            double ratio=(double)IconStore.CatalogEdge/Math.Max(w,h);
+        int edge=IconStore.OriginalEdge;
+        if(Math.Max(w,h)>edge){
+            double ratio=(double)edge/Math.Max(w,h);
             src=new TransformedBitmap(src,new ScaleTransform(ratio,ratio));
             w=src.PixelWidth;h=src.PixelHeight;
         }
@@ -107,7 +108,7 @@ public static class StartCatalog {
             // ICONONLY | BIGGERSIZEOK. Preserve the largest native resource
             // and downsample it once in WIC instead of asking GDI to stretch.
             if(SHCreateItemFromParsingName(path,IntPtr.Zero,ref guid,out factory)==0&&
-               factory.GetImage(new Size{w=IconStore.CatalogEdge,h=IconStore.CatalogEdge},5,out bitmap)==0&&bitmap!=IntPtr.Zero){
+               factory.GetImage(new Size{w=IconStore.OriginalEdge,h=IconStore.OriginalEdge},5,out bitmap)==0&&bitmap!=IntPtr.Zero){
                 var result=Pixels(Imaging.CreateBitmapSourceFromHBitmap(bitmap,IntPtr.Zero,System.Windows.Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions()));
                 if(result!=null&&batch!=null)lock(Gate){
                     if(collecting==batch)batch[path]=new WeakReference(result);
@@ -211,7 +212,7 @@ public static class StartCatalog {
             while(j<i&&!String.Equals(path,sources[j],StringComparison.OrdinalIgnoreCase))j++;
             if(j<i)continue;
             best=(BitmapSource)Prefer(best,ReadIcon(path));
-            if(Resolution(best)>=IconStore.CatalogEdge&&CatalogArtwork.Identify(best)!=null)break;
+            if(Resolution(best)>=IconStore.OriginalEdge&&CatalogArtwork.Identify(best)!=null)break;
         }
         return best;
     }

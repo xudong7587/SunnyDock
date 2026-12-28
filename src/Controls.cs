@@ -75,13 +75,13 @@ public partial class Dock {
  Popup overflow;
  void BindTrayEntry(Grid button,Popup popup,TrayItem entry){
     Point origin=new Point();
-    button.ToolTip=entry.Name+"\n拖到 Dock 固定 · Shift+右键打开原托盘菜单";
+    button.ToolTip=entry.Name+(Shell.NativeMode?"\n右键固定到 Dock":"\n拖到 Dock 固定")+" · Shift+右键打开原托盘菜单";
     System.Windows.Automation.AutomationProperties.SetName(button,entry.Name);
     button.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){
        origin=e.GetPosition(button);e.Handled=button.CaptureMouse();
     };
     button.MouseMove+=delegate(object sender,MouseEventArgs e){
-       if(!button.IsMouseCaptured)return;
+       if(!button.IsMouseCaptured||Shell.NativeMode)return;
        if(e.LeftButton!=MouseButtonState.Pressed){button.ReleaseMouseCapture();return;}
        var delta=e.GetPosition(button)-origin;
        if(Math.Abs(delta.X)<SystemParameters.MinimumHorizontalDragDistance&&
@@ -116,7 +116,9 @@ public partial class Dock {
     if(overflow!=null&&overflow.IsOpen){overflow.IsOpen=false;return;}
     var anchor=tiles.Find(t=>t.right=="up");
     if(anchor==null||!anchor.slot.IsVisible)return;
-    var target=anchor.slot;
+    ShowOverflow(anchor.slot);
+ }
+ void ShowOverflow(FrameworkElement target){
     var popup=overflow=new Popup{StaysOpen=true,AllowsTransparency=true,PlacementTarget=target,Placement=PlacementMode.Top};
     var list=Widgets.OverflowItems();
     int cols=Math.Min(6,Math.Max(1,(int)Math.Ceiling(Math.Sqrt(list.Count*1.35))));

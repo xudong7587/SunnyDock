@@ -21,6 +21,12 @@ internal sealed class QuickState {
  Action failure;
  internal event Action Changed;
  internal int Value {get{return Writing?requested:confirmed;}}
+ // Last session's state is a paint hint only. Gestures and toggles must
+ // still use this session's hardware result, never the remembered value.
+ internal int Hint=-2;
+ internal long HintTicks;
+ internal bool Refreshed;
+ internal int DisplayValue {get{return Value==-2?Hint:Value;}}
  internal bool Writing {get{return requested>=0;}}
  internal QuickState(Func<int,Task<int>> access,int spacing=0){
     this.access=access;this.spacing=spacing;
@@ -44,6 +50,9 @@ internal sealed class QuickState {
           int previous=Value;
           // A transient background read failure must not erase a good value.
           if(result>=0||confirmed<0||job>=0)confirmed=result;
+          if(result>=0&&Shell.NativeMode){
+             Hint=result;HintTicks=DateTime.UtcNow.Ticks;Refreshed=true;
+          }
           if(pending<0){
              requested=-1;
              if(previous!=Value||job>=0)Notify();
@@ -55,7 +64,7 @@ internal sealed class QuickState {
  }
 }
 
-public class QuickPanel {
+public partial class QuickPanel {
  readonly Dock owner;
  static readonly QuickState wifiState=new QuickState(v=>v<0?DockRadio.Read(true):DockRadio.Set(true,v==1));
  static readonly QuickState bluetoothState=new QuickState(v=>v<0?DockRadio.Read(false):DockRadio.Set(false,v==1));
@@ -96,16 +105,36 @@ public class QuickPanel {
  void Show(bool clicked){
     if(panel!=null||anchor==null||!anchor.IsVisible)return;
     try{
+       if(Shell.NativeMode)LoadHints();
        var p=anchor.PointToScreen(new Point(anchor.ActualWidth/2,0));
        var m=PresentationSource.FromVisual(owner).CompositionTarget.TransformToDevice;
        var rect=owner.screen.Bounds;
+       // Work in device pixels until the final assignment. At 125/150/175%
+       // scaling the half-width and the height need not be whole pixels.
+       double width=Math.Round(366*m.M11),height=Math.Round(343*m.M22);
+       double left=Math.Max(rect.Left,Math.Min(Math.Round(p.X-width/2),rect.Right-width));
+       double top=Math.Max(rect.Top,Math.Min(Math.Round(p.Y-3*m.M22)-height,rect.Bottom-height));
        var stack=new StackPanel{Margin=new Thickness(18,13,18,13)};
-       var plate=new GlassPlate(23,true){Child=stack,Margin=new Thickness(15)};
-       var win=panel=new Window{Title="SunnyDock · 控制中心",Width=366,Height=343,
-          Left=Math.Max(rect.Left/m.M11,Math.Min(p.X/m.M11-183,rect.Right/m.M11-366)),Top=Math.Max(rect.Top/m.M22,p.Y/m.M22-346),
-          Content=plate,Owner=owner,Topmost=true,ShowInTaskbar=false,ShowActivated=false,
+       // Composite the shadow on the background alone. Putting the controls
+       // inside that effect would rasterize and resample all the small type.
+       var surface=new Grid{Margin=new Thickness(15)};
+       surface.Children.Add(new GlassPlate(23,true));
+       surface.Children.Add(stack);
+       var win=panel=new Window{Title="SunnyDock · 控制中心",Width=width/m.M11,Height=height/m.M22,
+          Left=left/m.M11,Top=top/m.M22,UseLayoutRounding=true,SnapsToDevicePixels=true,
+          Content=surface,Owner=owner,Topmost=true,ShowInTaskbar=false,ShowActivated=false,
           Background=Brushes.Transparent,WindowStyle=WindowStyle.None,AllowsTransparency=true,ResizeMode=ResizeMode.NoResize};
+       TextOptions.SetTextFormattingMode(win,TextFormattingMode.Display);
+       TextOptions.SetTextRenderingMode(win,TextRenderingMode.Grayscale);
+       TextOptions.SetTextHintingMode(win,TextHintingMode.Fixed);
        win.SourceInitialized+=delegate{Shell.InitWindow(win,false);};
+       if(Shell.NativeMode){
+          win.ShowActivated=true;
+          win.Deactivated+=delegate{Dismiss();};
+          win.KeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){
+             if(e.Key==System.Windows.Input.Key.Escape)Dismiss();
+          };
+       }
        win.MouseLeave+=delegate{Leave();};
        win.MouseRightButtonUp+=delegate{Dismiss();Shell.Keys(65);};
        win.Closed+=delegate{if(win==panel)panel=null;};
@@ -171,10 +200,11 @@ public class QuickPanel {
     var cache=wifi?wifiState:bluetoothState;
     var status=Skin.Label("",11,"#626266");text.Children.Add(status);row.Children.Add(text);
     Action display=delegate{
-       int value=cache.Value;
+       int value=cache.DisplayValue;
        disc.Background=Skin.Brush(value==1?"#1679F7":"#16000000");
        glyph.Foreground=value==1?Brushes.White:Skin.Brush("#343436");
-       status.Text=cache.Writing?"切换中":value==1?"已开启":value==0?"已关闭":value==-2?"读取中":"系统设置";
+       status.Text=cache.Writing?"切换中":cache.Value==-2&&value>=0?(value==1?"上次开启":"上次关闭"):
+          value==1?"已开启":value==0?"已关闭":value==-2?"读取中":"系统设置";
     };
     display();
     var toggle=Skin.Hit(row,delegate{
@@ -222,14 +252,14 @@ public class QuickPanel {
            if(current>=0)Set(current+delta);
            else if(current==-2)steps+=delta;
        };
-       track.SizeChanged+=delegate{if(current>=0)Display(current);};
+       track.SizeChanged+=delegate{if(cache.DisplayValue>=0)Display(current);};
        ShowValue();
        Loaded+=delegate{cache.Changed+=ShowValue;ShowValue();};
        Unloaded+=delegate{cache.Changed-=ShowValue;};
     }
     void ShowValue(){
        int v=cache.Value;
-       if(current==v)return;
+       if(current==v&&v!=-2)return;
        Display(v);
        // Accept the first gesture even if the monitor is still responding.
        if(v>=0&&(initial>=0||steps!=0)){
@@ -239,8 +269,10 @@ public class QuickPanel {
        }
     }
     void Display(int v){
-        current=v;value.Text=v<0?"打开快速设置":v+"%";
-        fill.Width=Math.Max(0,track.ActualWidth*v/100);
+        current=v;
+        int shown=cache.DisplayValue;
+        value.Text=shown==-2?"…":shown<0?"打开快速设置":shown+"%";
+        fill.Width=Math.Max(0,track.ActualWidth*shown/100);
     }
     void Change(double x){
         int v=(int)Math.Round(100*x/Math.Max(1,track.ActualWidth));

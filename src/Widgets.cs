@@ -154,7 +154,6 @@ internal static class Widgets {
         }
         glyph.HorizontalAlignment=HorizontalAlignment.Center;
         glyph.VerticalAlignment=VerticalAlignment.Center;
-        return new GlassPlate(.2625*size,false){Width=size,Height=size,Child=glyph,
-            Recessed=key=="up"||key=="control"};
+        return new GlassPlate(.2625*size,false){Width=size,Height=size,Child=glyph};
     }
 }

@@ -61,7 +61,10 @@ internal partial class SunnyStart : Grid {
         return host=window;
     }
     static Rect MenuBounds(Dock owner,double dockTop,Matrix dpi){
-        var b=owner.screen.Bounds;
+        return MenuBounds(owner.screen,dockTop,dpi);
+    }
+    static Rect MenuBounds(System.Windows.Forms.Screen screen,double dockTop,Matrix dpi){
+        var b=screen.Bounds;
         double bottom=dockTop/dpi.M22-8;
         double w=Math.Min(1124,b.Width/dpi.M11-24);
         double h=Math.Max(190,Math.Min(722,bottom-b.Top/dpi.M22-12));
@@ -80,6 +83,11 @@ internal partial class SunnyStart : Grid {
         }
         catch(Exception ex){Shell.Log("Start warm-up: "+ex.Message);}
     }
+    static System.Threading.Tasks.Task DecodeFirstPage(List<StartProgram> found){
+        var pins=new HashSet<string>(LoadFavorites(found).SelectMany(g=>g.Items),favoriteComparer);
+        var visible=found.Where(p=>pins.Contains(p.Id)).Take(48).Concat(ByInitial(found).Take(32));
+        return IconStore.Preload(visible.SelectMany(p=>new[]{p.MenuKey,p.DesignKey,p.Key}));
+    }
     static async void PrepareFirstPage(List<StartProgram> found){
         try{
             // The menu and the application catalog finish independently.
@@ -89,9 +97,7 @@ internal partial class SunnyStart : Grid {
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             if(!Shell.views.Any(v=>v.CanSampleEdges))return;
             LocalStudio.Initialize();
-            var pins=new HashSet<string>(LoadFavorites(found).SelectMany(g=>g.Items),favoriteComparer);
-            var visible=found.Where(p=>pins.Contains(p.Id)).Take(48).Concat(ByInitial(found).Take(32));
-            await IconStore.Preload(visible.SelectMany(p=>new[]{p.MenuKey,p.DesignKey,p.Key}));
+            await DecodeFirstPage(found);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var dock=Shell.views.FirstOrDefault(v=>v.CanSampleEdges);
             if(dock==null||cache!=found||active!=null||standby!=null)return;
@@ -120,6 +126,7 @@ internal partial class SunnyStart : Grid {
                 }
                 if(active!=null&&active.IsVisible&&active.query==null&&active.main.Children.Count>=2)
                     active.CatalogReady(cache??new List<StartProgram>());
+                else if(NativeTools.ResidentStart)PrepareNativeLayout();
                 else if(found!=null&&found.Count>0){
                     if(host==null)ui.BeginInvoke(DispatcherPriority.ApplicationIdle,new Action(WarmWindow));
                     if(!Shell.StudioTesting)PrepareFirstPage(found);
@@ -176,7 +183,7 @@ internal partial class SunnyStart : Grid {
         try{menu.OpenMenu(owner,area);return menu;}
         catch{menu.DismissMenu();throw;}
     }
-    void OpenMenu(Window owner,Rect area){
+    void OpenMenu(Window owner,Rect area,Matrix? nativeDpi=null){
         opening++;
         var window=MenuWindow();
         window.Owner=owner;window.ShowActivated=!preview&&!Shell.StudioTesting;
@@ -186,16 +193,18 @@ internal partial class SunnyStart : Grid {
         if(!reuse)ApplyStartGlass();
         // Hover only changes the controls. Composite the stationary glass
         // and its shadow once, independently of text, icons and tooltips.
-        if(!preview)plateLayer.CacheMode=new BitmapCache(1);
-        window.Content=this;
+        // The resident page already owns a precomposed snapshot. Another
+        // full-size bitmap cache allocates a new render target on every Show.
+        if(!preview&&!NativeTools.ResidentStart)plateLayer.CacheMode=new BitmapCache(1);
+        if(window.Content!=this)window.Content=this;
         WatchOutside();
         // The window must be mapped for WPF layout and keyboard focus. Keep
         // its last native frame off the desktop while the new one is drawn.
-        if(glassMenu)BeginStartGlass(area,PresentationSource.FromVisual(owner).CompositionTarget.TransformToDevice);
+        if(glassMenu)BeginStartGlass(area,nativeDpi??PresentationSource.FromVisual(owner).CompositionTarget.TransformToDevice);
         window.Show();
         if(!reuse)BuildMenuContent();
         else if(!preview&&!Shell.StudioTesting)query.Focus();
-        if(cache==null&&loading){
+        if(cache==null&&loading&&!NativeTools.ResidentStart){
             // A fast cold scan often finishes just after the first frame.
             // Avoid flashing a placeholder, but don't wait on a slow shell.
             int ticket=opening;
@@ -276,14 +285,22 @@ internal partial class SunnyStart : Grid {
         if(host!=null&&host.Content==this){
             var window=host;
             window.Hide();FocusManager.SetFocusedElement(window,null);
-            window.Content=null;window.Owner=null;
+            if(!keep||!NativeTools.ResidentStart||discardHost)window.Content=null;
+            window.Owner=null;
             ReleaseSurface(window);
         }
         if(plateLayer!=null)plateLayer.CacheMode=null;
-        if(menuGlass!=null&&glassMenu)menuGlass.Background=Brushes.Transparent;
+        if(menuGlass!=null&&glassMenu){
+            menuGlass.Background=Brushes.Transparent;
+            if(NativeTools.ResidentStart){
+                menuGlass.Effect=null;
+                menuGlass.UpdateLayout();
+            }
+        }
         brightness=null;
         if(keep)ParkMenu();
         if(Dismissed!=null)Dismissed();
+        if(NativeTools.ResidentStart&&!preview){PrepareNativeLayout();AfterStartHidden();}
     }
     internal void Fill(List<StartProgram> items){
         try{

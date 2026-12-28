@@ -6,7 +6,7 @@ using System.Windows.Threading;
 
 partial class SunnyStart {
     // Reuse only a clean first page. One detached tree is enough, regardless
-    // of monitor count. Expiry releases it even if the menu isn't used again.
+    // of monitor count. The dedicated Start host keeps its page until exit.
     static SunnyStart standby;
     static DispatcherTimer expiry;
     int opening;
@@ -38,6 +38,7 @@ partial class SunnyStart {
     }
     static void ClearStandby(){
         if(expiry!=null){expiry.Stop();expiry=null;}
+        if(standby!=null&&host!=null&&host.Content==standby)host.Content=null;
         standby=null;
     }
     // Prepare a single, detached page after its icons have been decoded.
@@ -58,9 +59,12 @@ partial class SunnyStart {
     static SunnyStart TakeMenu(Rect area){
         string key=LayoutKey(area);
         var menu=standby;
-        ClearStandby();
-        if(menu==null||menu.layoutKey!=key||cache!=menu.programs||!menu.RowsCurrent())
+        if(menu==null||menu.layoutKey!=key||cache!=menu.programs||!menu.RowsCurrent()){
+            ClearStandby();
             return new SunnyStart(area.Width){layoutKey=key};
+        }
+        // A clean page can remain attached to the same hidden native HWND.
+        standby=null;ClearStandby();
         menu.closing=false;
         return menu;
     }
@@ -81,7 +85,7 @@ partial class SunnyStart {
         firstRender=null;frameReady=layoutReady=presented=inkQueued=false;
         columns=0;surfaceHandle=IntPtr.Zero;
         standby=this;
-        expiry=Shell.Repeat(90000,ClearStandby);
+        if(!NativeTools.ResidentStart)expiry=Shell.Repeat(90000,ClearStandby);
     }
 
     // A mouse click has a useful head start over its button-up event. Prepare

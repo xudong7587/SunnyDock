@@ -70,6 +70,9 @@ partial class SunnyStart {
         if(!GetCursorPos(out point))return;
         var target=WindowFromPoint(point);
         if(target==IntPtr.Zero||target==surfaceHandle)return;
+        // Rust decides on release whether a Dock press toggles Start.
+        // Dismissing here on mouse-down would reopen it on mouse-up.
+        if(NativeTools.IsDockPress(target))return;
         var source=HwndSource.FromHwnd(target);
         // WPF popup HWNDs (including app, favorites and power menus) and
         // Dock clicks are handled by WPF. Never preempt the tile handler.

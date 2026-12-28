@@ -30,6 +30,7 @@ public static partial class LocalStudio {
     static bool attempted;
     public static IntPtr Handle {get{return window!=null&&window.IsVisible?new WindowInteropHelper(window).Handle:IntPtr.Zero;}}
     public static void Show(string key){
+        if(Shell.NativeMode)NativeTools.PrepareLibrary();
         if(window==null){
             var w=new StudioBrowser(key);
             window=w;w.Closed+=delegate{window=null;Shell.Later(1,Shell.Refresh);};
@@ -43,7 +44,7 @@ public static partial class LocalStudio {
         using(var sha=SHA256.Create())return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-","").ToLowerInvariant();
     }
     static string Hash(string text) { return Hash(Utf8.GetBytes(text)); }
-    static void Write(string path,byte[] bytes)
+    internal static void Write(string path,byte[] bytes)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         string tmp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
@@ -113,10 +114,21 @@ public static partial class LocalStudio {
         var b=new RenderTargetBitmap(256,256,96,96,PixelFormats.Pbgra32);
         b.Render(view);b.Freeze();return b;
     }
+    sealed class AppOrder {public List<string> order {get;set;}}
+    internal static void SaveProfile(){
+        string path=Path.Combine(Shell.Dir,"glass.json");
+        // The native Dock owns app order. An editor can stay open across one
+        // or more drags, so never write back its startup copy of that field.
+        if(Shell.NativeMode&&File.Exists(path)){
+            var disk=json.Deserialize<AppOrder>(File.ReadAllText(path,Utf8));
+            if(disk!=null&&disk.order!=null)Looks.data.order=disk.order;
+        }
+        Write(path,Utf8.GetBytes(json.Serialize(Looks.data)));
+    }
     static void Commit(Dictionary<string,string> next){
         var old=Looks.data.art;
         Looks.data.art=next;
-        try{Write(Path.Combine(Shell.Dir,"glass.json"),Utf8.GetBytes(json.Serialize(Looks.data)));}
+        try{SaveProfile();}
         catch{Looks.data.art=old;throw;}
         Looks.revision++;
         foreach(var view in Shell.views)view.Populate();

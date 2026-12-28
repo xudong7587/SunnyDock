@@ -123,6 +123,10 @@ public partial class Settings:Window {
     Open(initialTab,app);
  }
  public void Open(int tab,DockApp app){
+    if(Shell.NativeMode){
+       if(tab==1)NativeTools.PrepareLibrary();
+       else if(tab!=2||app==null||app.Key!="cw")NativeTools.PrepareApps();
+    }
     if(tab!=3){CloseStartPreview();previewTarget=null;previewLabel=null;}
     FlushAppearance();demo=null;demoInk=null;displayHint=null;
     if(tab!=2||app!=null)editWidgetGlass=false;
@@ -431,6 +435,7 @@ public partial class Settings:Window {
     content.Children.Add(facesRow);
  }
  void CodexPanel(){
+    if(Shell.NativeMode)QuotaFace.ReadForPanel();
     var panel=new StackPanel{Margin=new Thickness(16,13,16,13)};
     var card=Card(panel);card.Margin=new Thickness(0,11,0,0);
     var line=new DockPanel{Height=33};

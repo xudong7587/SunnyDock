@@ -106,7 +106,7 @@ partial class SunnyStart {
         add("音乐",Skin.Mark("\uE8D6",16,MenuInk),delegate{RailOpen("shell:My Music");});
         add("图片",RailLine("M5 3H19Q21 3 21 5V19Q21 21 19 21H5Q3 21 3 19V5Q3 3 5 3Z M3 16L9 10Q10 9 11 10L21 19M15 8A1 1 0 1 0 17 8A1 1 0 1 0 15 8"),delegate{RailOpen("shell:My Pictures");});
         add("用户文件夹",RailLine("M10 20H4Q2 20 2 18V6Q2 4 4 4H9L12 7H20Q22 7 22 9M2 9H10L12 7M15 13A2 2 0 1 0 19 13A2 2 0 1 0 15 13M13 19Q13 17 15 17H19Q21 17 21 19Q21 22 17 22Q13 22 13 19Z"),delegate{RailOpen("shell:Profile");});
-        add("SunnyDock 设置",RailLine("M2 6H12M16 6H22M12 6A2 2 0 1 0 16 6A2 2 0 1 0 12 6 M2 12H6M10 12H22M6 12A2 2 0 1 0 10 12A2 2 0 1 0 6 12 M2 18H13M17 18H22M13 18A2 2 0 1 0 17 18A2 2 0 1 0 13 18"),delegate{RailRun(Dock.Configure);});
+        add("SunnyDock 设置",new Image{Width=20,Height=20,Source=Settings.Logo},delegate{RailRun(NativeTools.OpenSettings);});
         add("Windows 设置",Skin.Mark("\uE713",16,MenuInk),delegate{RailOpen("ms-settings:");});
         add("Windows 安全中心",RailLine("M12 2L21 5V11Q21 18 12 22Q3 18 3 11V5ZM12 2V22M3 11H21"),delegate{RailOpen("windowsdefender:");});
         add("电源",RailLine("M12 2V11M7 4.6A9.3 9.3 0 1 0 17 4.6"),delegate{RailPower((FrameworkElement)stack.Children[stack.Children.Count-1]);});

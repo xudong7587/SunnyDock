@@ -146,10 +146,14 @@ public static partial class DockApps {
     static void Init(){
         if(pins!=null)return;
         try{pins=new JavaScriptSerializer().Deserialize<List<string>>(File.ReadAllText(Store));if(pins!=null){pins.RemoveAll(String.IsNullOrWhiteSpace);return;}}catch{}
-        string bar=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),@"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-        pins=new List<string>{Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe")};
-        foreach(var link in new[]{"Microsoft Edge.lnk","微信.lnk"})if(File.Exists(Path.Combine(bar,link)))pins.Add(Path.Combine(bar,link));
+        pins=DefaultPins();
         Save();
+    }
+    static List<string> DefaultPins(){
+        string bar=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),@"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+        var result=new List<string>{Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe")};
+        foreach(var link in new[]{"Microsoft Edge.lnk","微信.lnk"})if(File.Exists(Path.Combine(bar,link)))result.Add(Path.Combine(bar,link));
+        return result;
     }
     static int pinVersion;
     static bool Save(){

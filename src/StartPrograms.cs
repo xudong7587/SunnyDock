@@ -50,7 +50,7 @@ internal sealed class StartProgram {
     public void Launch(){
         if(String.Equals(Key,Shell.Exe,StringComparison.OrdinalIgnoreCase)&&
            String.Equals(Name,"SunnyDock",StringComparison.OrdinalIgnoreCase)){
-            Dock.Configure();return;
+            NativeTools.OpenSettings();return;
         }
         try{
             if(StartPrograms.Open(this))return;
@@ -132,6 +132,7 @@ internal static class StartPrograms {
 
     static Dictionary<string,ImageSource> Index(){
         var map=new Dictionary<string,ImageSource>(IgnoreCase);
+        if(NativeTools.ResidentStart)return map;
         foreach(var item in StartCatalog.Snapshot()){
             if(item.Icon==null)continue;
             map[item.Key]=item.Icon;

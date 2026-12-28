@@ -28,7 +28,6 @@ public sealed class GlassPlate : Decorator {
     readonly bool panel;
     Brush background,borderBrush;
     Brush surfaceLight;
-    internal bool Recessed;
     internal Brush SurfaceLight {
         get{return surfaceLight;}
         set{if(surfaceLight!=value){surfaceLight=value;InvalidateVisual();}}

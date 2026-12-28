@@ -21,7 +21,10 @@ internal static class DesktopFrame {
     // ownership is atomic even if a cancelled read is still finishing.
     internal sealed class PixelSlot {
         WeakReference spare;
+        int[] cleared;
         internal int[] Take(int count){
+            var ready=Interlocked.Exchange(ref cleared,null);
+            if(ready!=null&&ready.Length==count)return ready;
             var slot=Interlocked.Exchange(ref spare,null);
             var pixels=slot==null?null:slot.Target as int[];
             return pixels!=null&&pixels.Length==count?pixels:new int[count];
@@ -29,6 +32,9 @@ internal static class DesktopFrame {
         internal void Return(int[] pixels){
             if(pixels==null)return;
             Array.Clear(pixels,0,pixels.Length);
+            // A large high-DPI menu can exceed the transient slot's 4 MP
+            // limit. Keep just one zeroed buffer per stage in its own host.
+            if(NativeTools.ResidentStart){Interlocked.Exchange(ref cleared,pixels);return;}
             if(pixels.Length<=4194304)Interlocked.Exchange(ref spare,new WeakReference(pixels));
         }
     }

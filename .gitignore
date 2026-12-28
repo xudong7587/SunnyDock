@@ -6,3 +6,5 @@
 *.key
 *.log
 
+/native/target/
+/native/dist/

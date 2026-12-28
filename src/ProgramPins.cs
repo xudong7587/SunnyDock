@@ -56,16 +56,31 @@ public static partial class DockApps {
         if(Save())return true;
         pins=old;return false;
     }
+    static bool ReadStartPins(){
+        if(!NativeTools.ResidentStart){Init();return true;}
+        // Rust may have just edited pins.json. Never overwrite a malformed
+        // or temporarily unreadable file with the previous in-memory list.
+        try{
+            var saved=new System.Web.Script.Serialization.JavaScriptSerializer()
+                .Deserialize<List<string>>(System.IO.File.ReadAllText(Store));
+            if(saved==null||saved.Any(String.IsNullOrWhiteSpace))return false;
+            pins=saved;
+        }catch(System.IO.FileNotFoundException){pins=DefaultPins();}
+        catch(System.IO.DirectoryNotFoundException){pins=DefaultPins();}
+        catch{return false;}
+        return true;
+    }
     internal static bool IsPinned(StartProgram p){
-        Init();
+        if(!ReadStartPins())return false;
         string path=LaunchPath(p);
         return pins.Any(f=>SamePin(f,p.DesignKey,path));
     }
     internal static bool SetProgramPin(StartProgram p,bool pin,int insertion=-1){
         if(p==null||String.IsNullOrWhiteSpace(p.Id))return false;
-        Init();
+        if(!ReadStartPins())return false;
         string key=p.DesignKey,path=LaunchPath(p);
         if(!ChangePin(key,path,pin,true))return false;
+        if(NativeTools.ResidentStart)return true;
         var apps=Shell.apps;
         var app=apps.FirstOrDefault(a=>a.Key==key);
         if(pin){

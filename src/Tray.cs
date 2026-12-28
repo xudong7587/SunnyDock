@@ -151,6 +151,26 @@ public static class DockTray
         internal bool Queried;
     }
     static Dictionary<string,Picture> pictures=new Dictionary<string,Picture>();
+    // One-shot exports determine visibility before touching any PNG data.
+    static readonly Dictionary<Identity,Tuple<string,IntPtr>> nativeEntries=new Dictionary<Identity,Tuple<string,IntPtr>>();
+    internal static void ReadVisibleIcon(TrayItem item){
+        Tuple<string,IntPtr> entry;
+        if(!nativeEntries.TryGetValue(item.Identity,out entry))return;
+        using(var key=Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings\"+entry.Item1,false)){
+            if(key==null)return;
+            string source=key.GetValue("ExecutablePath") as string;
+            if(!String.Equals(item.BaseKey,"tray:"+Path.GetFileNameWithoutExtension(source),StringComparison.OrdinalIgnoreCase))return;
+            AttachPicture(item,entry.Item1,source,entry.Item2,key,pictures);
+        }
+    }
+    static void AttachPicture(TrayItem item,string child,string recorded,IntPtr owner,RegistryKey key,Dictionary<string,Picture> current){
+        var png=key.GetValue("IconSnapshot") as byte[];
+        var picture=current[child]=ReadPicture(child,recorded,owner,png!=null&&png.Length<=1048576?png:null,current);
+        item.Icon=picture.Image;
+        item.PopupImage=picture.Popup;
+        item.DistinctStatus=picture.Program!=null&&picture.Image!=picture.Program;
+        item.Executable=picture.Executable;
+    }
 
     // Explorer can write a known-folder GUID instead of a drive path.
     // Resolve only a live, validated local owner and never open a UNC target.
@@ -310,7 +330,7 @@ public static class DockTray
         return false;
     }
 
-    static string Label(string exe)
+    internal static string Label(string exe)
     {
         switch(exe.ToLowerInvariant())
         {
@@ -362,13 +382,9 @@ public static class DockTray
                         Identity=id,Host=taskbar};
                     // Explorer can update the icon in place. Reuse only a byte-for-byte
                     // match and discard records absent from this successful inventory.
-                    var png=key.GetValue("IconSnapshot") as byte[];
-                    var picture=current[child]=ReadPicture(child,recorded,id.Owner!=IntPtr.Zero?id.Owner:candidates[0],
-                        png!=null&&png.Length<=1048576?png:null,current);
-                    item.Icon=picture.Image;
-                    item.PopupImage=picture.Popup;
-                    item.DistinctStatus=picture.Program!=null&&picture.Image!=picture.Program;
-                    item.Executable=picture.Executable;
+                    var owner=id.Owner!=IntPtr.Zero?id.Owner:candidates[0];
+                    if(!NativeTray.Active)AttachPicture(item,child,recorded,owner,key,current);
+                    else if(!NativeTray.ClickOnly)nativeEntries[id]=Tuple.Create(child,owner);
                     locations.Add(item,b);
                     if(top)promoted.Add(item);
                 }
@@ -542,7 +558,7 @@ public static class DockTray
             foreach(var t in result)
             {
                 // Registry PNGs keep their alpha and need no screen capture.
-                if(t.Icon==null && t.Button!=null)
+                if(!NativeTray.Active && t.Icon==null && t.Button!=null)
                 {
                     t.Icon=Snapshot(host,t.Button);
                     if(t.Icon==null)
@@ -581,19 +597,24 @@ public static class DockTray
 
     // Resolve the actual XAML button only for a user activation. Merely viewing
     // the Dock grid or syncing its theme must never raise Explorer's overflow.
+    internal static bool Clicking {get{return Volatile.Read(ref clicking)!=0;}}
     internal static async void Click(TrayItem item,bool right)
     {
-        if(stopping || Interlocked.Exchange(ref clicking,1)!=0)return;
+        await ClickAsync(item,right).ConfigureAwait(false);
+    }
+    internal static async Task<bool> ClickAsync(TrayItem item,bool right)
+    {
+        if(stopping || Interlocked.Exchange(ref clicking,1)!=0)return false;
         try
         {
             var loop=await worker.Value.ConfigureAwait(false);
-            await loop.InvokeAsync(delegate{ClickOnWorker(item,right);}).Task.ConfigureAwait(false);
+            return await loop.InvokeAsync<bool>(delegate{return ClickOnWorker(item,right);}).Task.ConfigureAwait(false);
         }
-        catch {}
+        catch {return false;}
         finally { Interlocked.Exchange(ref clicking,0); }
     }
 
-    static void ClickOnWorker(TrayItem item,bool right)
+    static bool ClickOnWorker(TrayItem item,bool right)
     {
         IntPtr dpi=SetThreadDpiAwarenessContext(new IntPtr(-4));
         try
@@ -601,35 +622,39 @@ public static class DockTray
             if(!item.Overflow)
             {
                 var current=pinned.Find(t=>t.Key==item.Key && t.Name==item.Name);
-                if(current!=null && Activate(current.Button,current.Host,right))return;
+                if(current!=null && Activate(current.Button,current.Host,right))return true;
             }
             var app=System.Windows.Application.Current;
-            if(app==null || app.Dispatcher.HasShutdownStarted)return;
+            if(!NativeTray.Active && (app==null || app.Dispatcher.HasShutdownStarted))return false;
             bool opened=item.Overflow && Activate(arrow,shell,false);
             if(!opened)
             {
-                app.Dispatcher.Invoke(new Action(delegate{Shell.Borrow(right?1700:950);}));
-                Thread.Sleep(100);
+                if(!Shell.NativeMode){
+                    app.Dispatcher.Invoke(new Action(delegate{Shell.Borrow(right?1700:950);}));
+                    Thread.Sleep(100);
+                }
                 var visible=Scan(false);
                 if(!item.Overflow)
                 {
                     var actual=Match(visible,item);
-                    if(actual!=null)Activate(actual.Button,actual.Host,right);
-                    return;
+                    return actual!=null&&Activate(actual.Button,actual.Host,right);
                 }
-                if(!ToggleOverflow())return;
+                if(!ToggleOverflow())return false;
             }
+            bool delivered=false;
             for(int i=0;i<12 && !stopping;i++)
             {
                 Thread.Sleep(i==0?65:35);
                 var actual=Match(Scan(true),item);
                 if(actual==null)continue;
                 if(!Activate(actual.Button,actual.Host,right))continue;
-                if(right)return;
+                if(right)return true;
+                delivered=true;
                 Thread.Sleep(120);
                 break;
             }
             if(Scan(true).Count!=0)ToggleOverflow();
+            return delivered;
         }
         finally { if(dpi!=IntPtr.Zero)SetThreadDpiAwarenessContext(dpi); }
     }

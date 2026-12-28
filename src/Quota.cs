@@ -72,6 +72,7 @@ public partial class QuotaFace : FrameworkElement
         Schedule();
     }
     static void Schedule(){
+        if(Shell.NativeMode)return; // A settings preview must never start a polling server.
         if(repaint==null||!Looks.data.codexBound||!Widgets.Enabled("cw")){timer.Stop();return;}
         if(!timer.IsEnabled)timer.Start();
         if(next<=DateTime.UtcNow&&!Busy)Run("read");
@@ -143,7 +144,7 @@ public partial class QuotaFace : FrameworkElement
         }
     }
     // Only server reset timestamps can drive the weekly countdown.
-    static string Countdown(DateTime deadline,DateTime now)
+    internal static string Countdown(DateTime deadline,DateTime now)
     {
         if(deadline==default(DateTime)) return "—";
         TimeSpan left=deadline.ToUniversalTime()-now.ToUniversalTime();
