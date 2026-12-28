@@ -32,17 +32,6 @@ pub struct Model {
 }
 impl Model {
     pub fn new(profile: &Path, c: Value, apps: Vec<App>) -> Self {
-        let mode = c["mode"].as_u64().unwrap_or(0).min(2) as usize;
-        let s = &c["styles"][mode];
-        let widget = if yes(&c["manualWidgetGlass"]) {
-            &c["widgetGlass"]
-        } else {
-            &Value::Null
-        };
-        let opacity = num(&s["opacity"], 8.);
-        let radius = num(&s["radius"], 15.).clamp(6., 30.);
-        let highlight = num(&s["highlight"], 33.);
-        let shadow = num(&s["shadow"], 12.);
         let bound = yes(&c["codexBound"]);
         let cache = profile.join("native-quota.txt");
         let fresh = cache
@@ -59,11 +48,8 @@ impl Model {
         let (q, r) = sample.trim().split_once('|').unwrap_or(("", ""));
         let prefs = Prefs {
             white: c["whiteDivider"].as_bool().unwrap_or(true),
-            mode: mode as i32,
-            opacity,
-            radius,
-            shadow,
-            highlight,
+            material: glass::Material::from_config(&c),
+            icon_size: num(&c["iconSize"], 44.).clamp(20., 56.) as u8,
             clock: num(&c["clock"], 2.) as i32,
             date: num(&c["date"], 2.) as i32,
             quota: q.parse::<u8>().ok().filter(|x| *x <= 100),
@@ -71,10 +57,6 @@ impl Model {
             divider: None,
             frames: c["frames"].as_bool().unwrap_or(true),
             quota_style: num(&c["quotaStyle"], 0.) as i32,
-            widget_radius: num(&widget["radius"], radius),
-            widget_highlight: num(&widget["highlight"], highlight),
-            widget_opacity: num(&widget["opacity"], opacity + 10.),
-            widget_shadow: num(&widget["shadow"], shadow),
         };
         let mut tiles = vec![Tile {
             key: "win".into(),
@@ -138,7 +120,7 @@ impl Model {
                 ..Default::default()
             });
         }
-        let icon = num(&c["iconSize"], 44.).clamp(20., 56.);
+        let icon = prefs.icon_size as f32;
         Self {
             icon,
             pitch: icon + num(&c["spacing"], 6.).min(32.),

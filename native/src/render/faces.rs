@@ -171,41 +171,48 @@ fn relief(pixel: &mut [u8], switches: bool, white: bool, x: f32, y: f32) {
     );
 }
 
-pub(super) fn button(dst: &mut Pixmap, p: &Prefs, mark: Option<bool>) {
-    let r = (p.widget_radius * 1.19 * 5.).clamp(1., 100.);
-    let shine = sat(p.widget_highlight * 0.01).sqrt();
-
-    let strength = if p.mode == 1 { 0.0078 } else { 0.0053 };
-    let overlay =
-        sat((p.widget_opacity - p.opacity) * strength / (1. - sat(p.opacity * strength)).max(0.01));
+pub(super) fn button_radius(p: &Prefs) -> f32 {
+    (p.material.button().radius as f32 * 1.19 * UNIT / p.icon_size.clamp(20, 56) as f32)
+        .min(UNIT * 0.5)
+}
+pub(super) fn button(dst: &mut Pixmap, p: &Prefs) {
+    use super::optics::{Lens, Ray};
+    let r = button_radius(p);
+    let mat = p.material;
+    let lens = Lens::new(
+        mat.button(),
+        mat.mode,
+        UNIT / p.icon_size.clamp(20, 56) as f32,
+    );
+    let below = mat.dock.film(mat.mode);
+    let overlay = sat((lens.film - below) / (1. - below));
+    let manual = mat.custom.is_some();
+    let extra_frost = (lens.rough - mat.dock.roughness(mat.mode)).max(0.);
     for (i, c) in dst.data_mut().chunks_exact_mut(4).enumerate() {
         let x = (i as u32 % SIDE) as f32 + 0.5;
         let y = (i as u32 / SIDE) as f32 + 0.5;
-        let depth = depth(x, y, UNIT, UNIT, r);
-        if depth <= -0.5 {
+        let d = depth(x, y, UNIT, UNIT, r);
+        if d <= -0.5 {
             continue;
         }
-        // Match WidgetMaterial.GlassLight. A broad reflection belongs to the
-        // shared glass. Only the two central symbols get a recessed edge.
-        let aa = sat(depth + 0.5);
-        over(c, 0xffffff, aa * overlay);
-        let t = sat(((x / UNIT - 0.24) * 0.52 + y / UNIT) / (1. + 0.52 * 0.52));
-        let (color, amount) = if t < 0.15 {
-            (mix(0xf1f8ff, 0xe5f3ff, t / 0.15), 86. - 67. * t / 0.15)
-        } else if t < 0.46 {
-            (0xe5f3ff, 19. * (0.46 - t) / 0.31)
-        } else if t < 0.78 {
-            (0x17263d, 6. * (t - 0.46) / 0.32)
-        } else {
-            (
-                mix(0x17263d, 0x0f182b, (t - 0.78) / 0.22),
-                6. + 27. * (t - 0.78) / 0.22,
-            )
-        };
-        over(c, color, aa * shine * amount / 255.);
-        if let Some(control) = mark {
-            relief(c, control, p.white, (x - 35.) / 1.3, (y - 35.) / 1.3);
+        let aa = sat(d + 0.5);
+        // The underlying plate already contains the film, colour and frost.
+        // A following button repeats only its curved lip, never the face.
+        if manual {
+            over(c, 0xffffff, aa * overlay);
+            over(c, 0xb7c5d4, aa * 0.42 * extra_frost * extra_frost);
         }
+        if d < 11. * lens.scale {
+            let ray = Ray::new(x, y, UNIT, UNIT, r, lens.scale);
+            ray.rim(c, &lens, aa);
+        }
+    }
+}
+pub(super) fn mark(dst: &mut Pixmap, white: bool, control: bool) {
+    for (i, c) in dst.data_mut().chunks_exact_mut(4).enumerate() {
+        let x = (i as u32 % SIDE) as f32 + 0.5;
+        let y = (i as u32 / SIDE) as f32 + 0.5;
+        relief(c, control, white, (x - 35.) / 1.3, (y - 35.) / 1.3);
     }
 }
 
@@ -215,9 +222,7 @@ pub(super) fn quota(dst: &mut Pixmap, p: &Prefs) {
         2 => true,
         _ => p.white,
     };
-    if p.quota_style == 0 {
-        button(dst, p, None);
-    } else {
+    if p.quota_style != 0 {
         if white {
             gradient(dst, 0x535969, 0x1e212e);
         } else {

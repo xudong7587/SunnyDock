@@ -8,14 +8,72 @@ using System.Windows.Media.Imaging;
 // a refracted source position per colour channel and a linear lighting term.
 // Input pixels, diffusion and the resulting colours are updated independently.
 public static partial class Glass {
-    internal sealed class Optics {
+    internal sealed partial class Optics {
         struct Sample {
             public int blue,green,red,gain,b,g,r,alpha;
+        }
+        // In a menu's interior each channel reads the same pixel. Liquid
+        // and frosted glass have one gain/alpha per row and one dithered
+        // offset per pixel. Aurora needs three full offsets at each pixel.
+        // The curved, refracting edge keeps the original eight integers.
+        struct Tint {
+            public int b,g,r,light;
+        }
+        sealed class Interior {
+            readonly bool aurora;
+            readonly double shoulder;
+            internal int start,columns,rows,used;
+            internal ushort[] offset;
+            internal int[] gain,alpha;
+            internal Tint[] tint;
+            int next,end,stride,row;
+            internal bool invalid;
+            internal Interior(Finish f,int mode,int width,int height){
+                aurora=mode==2;
+                shoulder=Shoulder(f.radius,width,height);
+            }
+            internal int Prepare(int w,int h,int width,int height){
+                // Stay inside Compose's straight strip, beyond the full
+                // horizontal shoulder even on rows near a rounded corner.
+                int left=(int)Math.Ceiling(Math.Max(12,shoulder)*w/width);
+                int top=(int)Math.Ceiling(12.0*h/height);
+                columns=w-2*left;rows=h-2*top;
+                if(columns<=0||rows<=0)return 0;
+                stride=w;start=next=top*w+left;end=start+columns;
+                if(aurora)tint=new Tint[columns*rows];
+                else{
+                    offset=new ushort[columns*rows];
+                    gain=new int[rows];alpha=new int[rows];
+                }
+                return columns*rows;
+            }
+            // Compose emits pixels in scan order. Build directly into the
+            // compact arrays, without allocating a second full-size map.
+            internal bool Contains(int i){return i==next&&row<rows;}
+            internal void Straight(int light,int shift,int coverage){
+                if(aurora||((uint)shift)>ushort.MaxValue)invalid=true;
+                else{
+                    if(next==end-columns){gain[row]=light;alpha[row]=coverage;}
+                    else if(light!=gain[row]||coverage!=alpha[row])invalid=true;
+                    offset[used]=(ushort)shift;
+                }
+                Advance();
+            }
+            internal void Colour(ref Sample s){
+                if(!aurora||s.blue!=next||s.green!=next||s.red!=next||(uint)s.gain>0xffffff)invalid=true;
+                else tint[used]=new Tint{b=s.b,g=s.g,r=s.r,light=s.alpha|s.gain};
+                Advance();
+            }
+            void Advance(){
+                used++;
+                if(++next==end){row++;end+=stride;next=end-columns;}
+            }
         }
         readonly int width,height;
         int w,h,blur;
         double dpi;
         Sample[] rays;
+        Interior interior;
         int[] input,work,scratch,pixels;
         bool fresh=true;
         internal void Invalidate(){fresh=true;}
@@ -33,14 +91,14 @@ public static partial class Glass {
             string next=Key(f,mode,width,height);
             lock(snapshotLock){
                 if(snapshotMap==null||snapshotMap.key!=next){
-                    var map=new Optics(f,mode,width,height);
-                    map.key=next;snapshotMap=map;
+                    snapshotMap=new Optics(f,mode,width,height,next);
                 }
                 return (Optics)snapshotMap.MemberwiseClone();
             }
         }
         static readonly DesktopFrame.PixelSlot menuInput=new DesktopFrame.PixelSlot();
         static readonly DesktopFrame.PixelSlot menuOutput=new DesktopFrame.PixelSlot();
+        internal static void ReleaseIdlePixels(){menuInput.Release();menuOutput.Release();}
         internal bool RenderMenu(int[] raw,int columns,int rows){
             // A one-shot snapshot never compares its input with a later frame.
             // The four blur passes can alternate between just two buffers:
@@ -70,14 +128,24 @@ public static partial class Glass {
             Compose(f,mode,width,height,width,height,0,null,false,0,this);
             fresh=true;
         }
-        public Optics(Finish finish,int mode,int width,int height){
+        public Optics(Finish finish,int mode,int width,int height):this(finish,mode,width,height,null){}
+        Optics(Finish finish,int mode,int width,int height,string snapshotKey){
             this.width=width;this.height=height;
+            key=snapshotKey;
+            if(key!=null)interior=new Interior(finish,mode,width,height);
             Compose(finish,mode,width,height,width,height,0,null,false,0,this);
+            // Future optical changes must never silently lose precision.
+            if(interior!=null&&interior.invalid){
+                interior=null;
+                Compose(finish,mode,width,height,width,height,0,null,false,0,this);
+            }
         }
         internal void Prepare(int cols,int rows,double scale,double sigma){
             w=cols;h=rows;dpi=96*scale;
             blur=Math.Min((Math.Min(w,h)-1)/2,(int)Math.Round(sigma*scale*1.225));
-            if(rays==null||rays.Length!=w*h)rays=new Sample[w*h];
+            int count=interior==null?0:interior.Prepare(w,h,width,height);
+            if(count==0)interior=null;
+            if(rays==null||rays.Length!=w*h-count)rays=new Sample[w*h-count];
         }
         int At(double x,double y){
             int col=Math.Min(w-1,Math.Max(0,(int)((.5+x/width)*w)));
@@ -85,12 +153,22 @@ public static partial class Glass {
             return row*w+col;
         }
         internal void Ray(int i,double x,double y,double fx,double fy,double gain,double b,double g,double r,double a){
-            rays[i]=new Sample{blue=At(x-fx,y-fy),green=At(x,y),red=At(x+fx,y+fy),
+            var sample=new Sample{blue=At(x-fx,y-fy),green=At(x,y),red=At(x+fx,y+fy),
                 gain=(int)(gain*1024+.5),b=(int)(b*1024+512),g=(int)(g*1024+512),
                 r=(int)(r*1024+512),alpha=Byte(255*a)<<24};
+            if(interior!=null){
+                if(interior.Contains(i)){interior.Colour(ref sample);return;}
+                i-=interior.used;
+            }
+            rays[i]=sample;
         }
         internal void Straight(int i,int gain,int offset,int alpha){
-            rays[i]=new Sample{blue=i,green=i,red=i,gain=gain,b=offset,g=offset,r=offset,alpha=alpha};
+            int slot=i;
+            if(interior!=null){
+                if(interior.Contains(i)){interior.Straight(gain,offset,alpha);return;}
+                slot-=interior.used;
+            }
+            rays[slot]=new Sample{blue=i,green=i,red=i,gain=gain,b=offset,g=offset,r=offset,alpha=alpha};
         }
         // Only the Dock synthesizes reflected colours from adjacent strips.
         // Let the compositor show the actual moving desktop through its face.
@@ -127,6 +205,40 @@ public static partial class Glass {
             }
         }
         static int Channel(int c,int gain,int offset){return Math.Min(255,Math.Max(0,(gain*c+offset)>>10));}
+        void ShadeRays(int[] colors,int first,int end,int skipped){
+            for(int p=first,i=first-skipped;p<end;p++,i++){
+                int gain=rays[i].gain;
+                int b=Channel(colors[rays[i].blue]&255,gain,rays[i].b);
+                int g=Channel((colors[rays[i].green]>>8)&255,gain,rays[i].g);
+                int r=Channel((colors[rays[i].red]>>16)&255,gain,rays[i].r);
+                pixels[p]=rays[i].alpha|(r<<16)|(g<<8)|b;
+            }
+        }
+        void ShadeMenu(int[] colors){
+            // Read each edge or centre run linearly. No expansion or
+            // per-pixel test for the material on the menu-open path.
+            var map=interior;
+            int p=0,j=0;
+            for(int y=0,x=map.start;y<map.rows;y++,x+=w){
+                ShadeRays(colors,p,x,j);
+                int end=x+map.columns;
+                if(map.tint==null){
+                    int gain=map.gain[y],alpha=map.alpha[y];
+                    for(p=x;p<end;p++,j++){
+                        int c=colors[p],offset=map.offset[j];
+                        pixels[p]=alpha|(Channel((c>>16)&255,gain,offset)<<16)|
+                            (Channel((c>>8)&255,gain,offset)<<8)|Channel(c&255,gain,offset);
+                    }
+                }else{
+                    for(p=x;p<end;p++,j++){
+                        int c=colors[p],light=map.tint[j].light,gain=light&0xffffff;
+                        pixels[p]=(light&~0xffffff)|(Channel((c>>16)&255,gain,map.tint[j].r)<<16)|
+                            (Channel((c>>8)&255,gain,map.tint[j].g)<<8)|Channel(c&255,gain,map.tint[j].b);
+                    }
+                }
+            }
+            ShadeRays(colors,p,w*h,j);
+        }
         // Sample a staggered grid against the last *rendered* input. Slowly
         // changing gradients therefore accumulate, while codec noise doesn't
         // repaint every tile. Keep a fast path for localized strong contrast.
@@ -168,13 +280,8 @@ public static partial class Glass {
                 Pass(work,scratch,w,h);Pass(scratch,work,h,w);
                 colors=work;
             }
-            for(int i=0;i<rays.Length;i++){
-                int gain=rays[i].gain;
-                int b=Channel(colors[rays[i].blue]&255,gain,rays[i].b);
-                int g=Channel((colors[rays[i].green]>>8)&255,gain,rays[i].g);
-                int r=Channel((colors[rays[i].red]>>16)&255,gain,rays[i].r);
-                pixels[i]=rays[i].alpha|(r<<16)|(g<<8)|b;
-            }
+            if(interior==null)ShadeRays(colors,0,n,0);
+            else ShadeMenu(colors);
             fresh=false;return true;
         }
         // One luminance sample per 4x4 block of the rendered glass. Keep

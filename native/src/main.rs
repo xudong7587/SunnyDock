@@ -1,10 +1,13 @@
 #![windows_subsystem = "windows"]
 mod apps;
+mod backdrop;
 mod frame;
+mod glass;
 mod layout;
 mod menu;
 mod preview;
 mod render;
+mod sampling;
 mod shell;
 mod start;
 use apps::App;
@@ -43,11 +46,8 @@ pub struct Tile {
 #[derive(Clone, Default)]
 pub struct Prefs {
     pub white: bool,
-    pub mode: i32,
-    pub opacity: f32,
-    pub highlight: f32,
-    pub shadow: f32,
-    pub radius: f32,
+    pub material: glass::Material,
+    pub icon_size: u8,
     pub clock: i32,
     pub date: i32,
     pub quota: Option<u8>,
@@ -55,10 +55,6 @@ pub struct Prefs {
     pub divider: Option<f32>,
     pub frames: bool,
     pub quota_style: i32,
-    pub widget_radius: f32,
-    pub widget_opacity: f32,
-    pub widget_shadow: f32,
-    pub widget_highlight: f32,
 }
 fn wide(v: &str) -> Vec<u16> {
     v.encode_utf16().chain(Some(0)).collect()
@@ -159,7 +155,11 @@ impl View {
         if smoke && !self.hidden {
             return true;
         }
-        self.surf.submit(self.h, l.x, l.y, frame)
+        let ok = self.surf.submit(self.h, l.x, l.y, frame);
+        if smoke && ok {
+            frame::live_frame(l.prefs.material, frame);
+        }
+        ok
     }
     unsafe fn tick(
         &mut self,
@@ -490,7 +490,9 @@ fn initial_config(dir: &Path) -> Value {
                   {"opacity":30,"frost":48,"highlight":68,"shadow":42,"refraction":52,"radius":15}],
         "widgetThemes":{"up":false,"control":false,"clock":false,"date":false},
         "rightOrder":["up","control","cw","clock","date"],"art":art,"order":[],
-        "manualWidgetGlass":false,"quotaStyle":0,"hiddenWidgets":[],"pinnedTray":[]
+        "manualWidgetGlass":true,
+        "widgetGlass":{"opacity":32,"frost":0,"highlight":33,"shadow":12,"refraction":10,"radius":15},
+        "quotaStyle":0,"hiddenWidgets":[],"pinnedTray":[]
     })
 }
 fn scan(profile: PathBuf) -> mpsc::Receiver<Model> {
@@ -609,7 +611,13 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
         return false;
     }
     if smoke {
-        views[0].snapshot();
+        if env::var_os("SUNNYDOCK_LIVE_TEST").is_none() {
+            views[0].snapshot();
+        } else {
+            for v in &mut views {
+                frame::sample_fixture(v);
+            }
+        }
     } else {
         recovery._guard = guard();
         if recovery._guard.is_none() {
@@ -642,6 +650,8 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
     let mut press: Option<(usize, usize, POINT)> = None;
     let mut panels = Panels::default();
     let mut fast = false;
+    let mut preview = None;
+    let mut sampler = sampling::Sampler::new();
     let Some(mut ticker) = frame::Clock::new() else {
         return false;
     };
@@ -662,6 +672,42 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
         } else {
             point
         };
+        if msg.message == glass::PREVIEW {
+            // Coalesce edits if the renderer is catching up after a stall.
+            let mut newest = None;
+            loop {
+                if let Some(change) = glass::Preview::decode(msg.wParam, msg.lParam, now) {
+                    newest = Some(change);
+                }
+                if PeekMessageW(
+                    &mut msg,
+                    null_mut(),
+                    glass::PREVIEW,
+                    glass::PREVIEW,
+                    PM_REMOVE,
+                ) == 0
+                {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    return true;
+                }
+            }
+            if let Some(change) = newest {
+                preview = Some(change);
+                if m.prefs.material != change.value {
+                    m.prefs.material = change.value;
+                    for v in &mut views {
+                        v.layout.prefs.material = change.value;
+                        v.dirty = true;
+                    }
+                    if !ticker.arm(None) {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
         if msg.message == WM_APP + 21 && !smoke {
             let target = views
                 .iter()
@@ -695,8 +741,10 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                 panels.open("settings", &views[0], 0);
             }
             if press.is_none() {
-                if let Ok(new) = rx.try_recv() {
-                    if !new.same(&m) {
+                if let Ok(mut new) = rx.try_recv() {
+                    new.prefs.material =
+                        glass::Preview::reconcile(&mut preview, new.prefs.material, now);
+                    if new.prefs.material != m.prefs.material || !new.same(&m) {
                         if m.apps.len() != new.apps.len()
                             || m.apps.iter().zip(&new.apps).any(|(a, b)| {
                                 a.key != b.key
@@ -780,6 +828,9 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                     );
                     v.moving = true;
                 }
+            }
+            if !smoke {
+                sampler.update(&mut views, now);
             }
             let t = local_now().timestamp();
             let changed = t != second;
@@ -1002,10 +1053,40 @@ mod profile_tests {
         );
         assert_eq!(m.tiles[0].art, Some(root.join("icons/example.png")));
         assert_eq!(m.tiles[3].key, "up");
+        let preset = glass::Finish {
+            opacity: 32,
+            ..Default::default()
+        };
+        assert_eq!(m.prefs.material.dock, glass::Finish::default());
+        assert_eq!(m.prefs.material.custom, Some(preset));
+        assert_eq!(
+            (m.prefs.quota_style, m.prefs.clock, m.prefs.date),
+            (0, 2, 2)
+        );
+        for key in ["cw", "up", "control"] {
+            assert!(m
+                .tiles
+                .iter()
+                .any(|tile| tile.key == key && tile.art.is_none()));
+        }
         apps::move_app(&m.apps, 0, 1, &root);
         let saved = initial_config(&root);
         assert_eq!(saved["art"]["win"], "example.png");
         assert_eq!(saved["order"][0], "b");
+        assert_eq!(glass::Material::from_config(&saved).custom, Some(preset));
+        // The fresh-install preset must never override an existing choice.
+        for (manual, expected) in [(false, None), (true, Some(67))] {
+            let old = serde_json::json!({"manualWidgetGlass":manual,"widgetGlass":{"opacity":67}});
+            fs::write(root.join("glass.json"), old.to_string()).unwrap();
+            let loaded = initial_config(&root);
+            assert_eq!(loaded, old);
+            assert_eq!(
+                glass::Material::from_config(&loaded)
+                    .custom
+                    .map(|f| f.opacity),
+                expected
+            );
+        }
         fs::remove_file(root.join("icons/index.json")).unwrap();
         fs::remove_file(root.join("glass.json")).unwrap();
         fs::remove_dir(root.join("icons")).unwrap();

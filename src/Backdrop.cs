@@ -22,6 +22,12 @@ internal static class DesktopFrame {
     internal sealed class PixelSlot {
         WeakReference spare;
         int[] cleared;
+        // While hidden, drop only returned buffers. A pending render owns
+        // its pixels until Return, even if it finishes after a dismissal.
+        internal void Release(){
+            Interlocked.Exchange(ref cleared,null);
+            Interlocked.Exchange(ref spare,null);
+        }
         internal int[] Take(int count){
             var ready=Interlocked.Exchange(ref cleared,null);
             if(ready!=null&&ready.Length==count)return ready;

@@ -119,7 +119,7 @@ public partial class Settings:Window {
        if(page==0)RefreshDisplayHint();
        else if(page==1)Open(1,target);
     };
-    Closed+=delegate{clockTimer.Stop();CloseStartPreview();FlushAppearance();demo=null;demoInk=null;Looks.Save();if(Shell.views.Count>0)Shell.Later(1,Shell.Refresh);};
+    Closed+=delegate{clockTimer.Stop();CloseStartPreview();FlushAppearance();demo=null;demoInk=null;SaveAppearance(glassEditing);if(Shell.views.Count>0)Shell.Later(1,Shell.Refresh);};
     Open(initialTab,app);
  }
  public void Open(int tab,DockApp app){
@@ -170,7 +170,9 @@ public partial class Settings:Window {
     demo=new GlassPlate(13,true){Child=row,Height=54,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
     demoInk=new WidgetInk(demo);
     Action<FrameworkElement> add=delegate(FrameworkElement icon){
-      icon.Effect=Skin.Shadow(.30,3.5,1);row.Children.Add(icon);
+      // WidgetMaterial owns the plate's effects, including during repaint.
+      if(!(icon is GlassPlate))icon.Effect=Skin.Shadow(.30,3.5,1);
+      row.Children.Add(icon);
     };
     add(Dock.Art(null,37));
     foreach(var app in Shell.apps.Take(4))add(Dock.Art(app,37));
@@ -186,11 +188,9 @@ public partial class Settings:Window {
     scene.Children.Add(demo);content.Children.Add(scene);Paint();
  }
  bool painting,paintAgain;
- async void Paint(){
-    if(painting){paintAgain=true;return;}
-    painting=true;
-    var target=demo;
-    var f=Looks.Now;
+ BitmapSource previewSample;
+ string previewOptics;
+ BitmapSource ArrangePreview(){
     // Match a 40-DIP Dock icon at the preview's 37-DIP size. Keep both ends
     // visible even when the user sets both the scale and the gap to maximum.
     var row=(StackPanel)demo.Child;
@@ -211,15 +211,28 @@ public partial class Settings:Window {
     }
     var local=new RenderTargetBitmap((int)Math.Round(demo.Width*2),108,192,192,PixelFormats.Pbgra32);
     local.Render(visual);local.Freeze();
+    return local;
+ }
+ async void Paint(bool layout=true){
+    var target=demo;
+    var f=Looks.Now;
+    // Reuse the wallpaper crop until the row changes. Film, shadow and rim
+    // respond immediately, even if the previous lens is still rendering.
+    if(layout||previewSample==null){previewSample=ArrangePreview();previewOptics=null;}
     demo.BorderBrush=Glass.Rim(f);demo.Radius=f.radius*.9;demo.Effect=WidgetMaterial.Shadow(f);
     demo.FilmOpacity=Glass.Film(f,Looks.data.mode);
     PaintButtons();
-    var finish=new Finish{radius=f.radius,frost=f.frost,opacity=f.opacity,highlight=f.highlight,refraction=f.refraction,shadow=f.shadow};
+    if(painting){paintAgain=true;return;}
     int mode=Looks.data.mode,width=(int)demo.Width;
+    string key=String.Join("/",mode,f.radius,f.frost,f.highlight,f.refraction);
+    if(previewOptics==key)return;
+    painting=true;
+    var local=previewSample;
+    var finish=new Finish{radius=f.radius,frost=f.frost,highlight=f.highlight,refraction=f.refraction};
     var brush=await System.Threading.Tasks.Task.Run(()=>Glass.PaintLive(finish,mode,width,54,local,false));
-    if(target==demo)target.Background=brush;
+    if(target==demo&&local==previewSample){target.Background=brush;previewOptics=key;}
     painting=false;
-    if(paintAgain&&demo!=null){paintAgain=false;Paint();}
+    if(paintAgain){paintAgain=false;if(demo!=null)Paint(false);}
  }
  void RefreshDisplayHint(){
     if(displayHint==null)return;
@@ -237,7 +250,7 @@ public partial class Settings:Window {
        row.Children.Add(thumb);
        if(selected)Right(row,Skin.Mark("\uE73E",13,Blue));
        row.Children.Add(T(new[]{"液态玻璃","雾面玻璃","极光玻璃"}[n],13,selected?Blue:Ink,true));
-       var button=Skin.Hit(row,delegate{Looks.data.mode=n;Looks.data.ClampWidgetForMode();Looks.Apply();Open(0,null);},selected?"#ECF4FF":"#FFFFFF","#E4EFFF",13);
+       var button=Skin.Hit(row,delegate{Looks.data.mode=n;Looks.data.ClampWidgetForMode();ApplyGlass();},selected?"#ECF4FF":"#FFFFFF","#E4EFFF",13);
        button.Margin=new Thickness(4,0,4,0);button.BorderBrush=B(selected?"#4C91FB":"#DFE6EF");button.BorderThickness=new Thickness(selected?1.5:.8);choices.Children.Add(button);
     }
     content.Children.Add(choices);
@@ -257,10 +270,10 @@ public partial class Settings:Window {
     }
     displayHint=T("",12,Mute);displayHint.Margin=new Thickness(8,0,0,0);
     screens.Children.Add(displayHint);rows.Children.Add(screens);RefreshDisplayHint();
-    Slider(rows,"整体大小",Looks.data.scale,Looks.MinScale,Looks.MaxScale,v=>Looks.data.scale=v);
-    Slider(rows,"图标大小",Looks.data.iconSize,Looks.MinIconSize,Looks.MaxIconSize,v=>Looks.data.iconSize=v," px");
-    Slider(rows,"图标间距",Looks.data.spacing,2,26,v=>Looks.data.spacing=v," px");
-    Slider(rows,"距屏幕底部",Dock.BottomGap,0,24,v=>Looks.data.bottomGap=v," px");
+    Slider(rows,"整体大小",Looks.data.scale,Looks.MinScale,Looks.MaxScale,v=>Looks.data.scale=v,"%",QueueLayout);
+    Slider(rows,"图标大小",Looks.data.iconSize,Looks.MinIconSize,Looks.MaxIconSize,v=>Looks.data.iconSize=v," px",QueueLayout);
+    Slider(rows,"图标间距",Looks.data.spacing,2,26,v=>Looks.data.spacing=v," px",QueueLayout);
+    Slider(rows,"距屏幕底部",Dock.BottomGap,0,24,v=>Looks.data.bottomGap=v," px",QueueLayout);
     rows.Children.Add(new Border{Height=1,Background=B("#E9EDF4"),Margin=new Thickness(0,3,0,3)});
     Slider(rows,"不透明度",f.opacity,dense?45:0,100,v=>f.opacity=v);
     Slider(rows,"雾化程度",f.frost,dense?72:0,100,v=>f.frost=v);
@@ -274,18 +287,25 @@ public partial class Settings:Window {
  void PaintButtons(){
     if(demo!=null)demoButtons.Apply(demo,((Panel)demo.Child).Children.OfType<GlassPlate>(),37d/40);
  }
- void FlushAppearance(){
+ void FlushAppearance(bool repaint=false){
     if(appearanceTimer==null||!appearanceTimer.IsEnabled)return;
     appearanceTimer.Stop();
+    if(glassPending)PublishGlass(false);
     if(editWidgetGlass){
        foreach(var d in Shell.views)d.CoatButtons();
        PaintButtons();
-    }else foreach(var d in Shell.views)d.Coat();
+    }else{
+       foreach(var d in Shell.views)d.Coat();
+       if(repaint&&demo!=null)Paint(layoutPending);
+    }
+    layoutPending=false;
  }
- void QueueAppearance(){
+ void QueueLayout(){layoutPending=true;QueueAppearance(false);}
+ void QueueAppearance(bool glass=true){
+    if(glass)glassEditing=glassPending=true;
     if(appearanceTimer==null){
-       appearanceTimer=new DispatcherTimer(DispatcherPriority.Background){Interval=TimeSpan.FromMilliseconds(50)};
-       appearanceTimer.Tick+=delegate{FlushAppearance();if(demo!=null&&!editWidgetGlass)Paint();};
+       appearanceTimer=new DispatcherTimer(DispatcherPriority.Render){Interval=TimeSpan.FromMilliseconds(16)};
+       appearanceTimer.Tick+=delegate{FlushAppearance(true);};
     }
     if(!appearanceTimer.IsEnabled)appearanceTimer.Start();
  }
@@ -309,16 +329,16 @@ public partial class Settings:Window {
    };
    Action slide=delegate{change(min+(int)Math.Round((Mouse.GetPosition(track).X-8.5)/Math.Max(1,track.ActualWidth-17)*(max-min)));};
    track.SizeChanged+=delegate{change(x);};
-   track.MouseLeftButtonDown+=delegate{track.Focus();track.CaptureMouse();slide();};
+   track.MouseLeftButtonDown+=delegate{track.Focus();track.CaptureMouse();slide();if(!track.IsMouseCaptured)SaveAppearance(changed==null);};
    track.MouseMove+=delegate{if(track.IsMouseCaptured)slide();};
-   track.MouseLeftButtonUp+=delegate{track.ReleaseMouseCapture();};
-   track.LostMouseCapture+=delegate{Looks.Save();};
-   track.KeyDown+=delegate(object o,KeyEventArgs e){if(e.Key==Key.Left||e.Key==Key.Right){change(x+(e.Key==Key.Right?1:-1));Looks.Save();e.Handled=true;}};
+   track.MouseLeftButtonUp+=delegate{if(track.IsMouseCaptured){slide();track.ReleaseMouseCapture();}};
+   track.LostMouseCapture+=delegate{SaveAppearance(changed==null);};
+   track.KeyDown+=delegate(object o,KeyEventArgs e){if(e.Key==Key.Left||e.Key==Key.Right){change(x+(e.Key==Key.Right?1:-1));SaveAppearance(changed==null);e.Handled=true;}};
    row.Children.Add(track);rows.Children.Add(row);
  }
  void AppearanceFooter(){
     var foot=new DockPanel{Margin=new Thickness(4,6,1,0)};
-    Right(foot,Button("还原材质",delegate{int n=Looks.data.mode;Looks.data.styles[n]=Looks.Preset(n);Looks.Apply();Open(0,null);},false,"\uE777"));
+    Right(foot,Button("还原材质",delegate{int n=Looks.data.mode;Looks.data.styles[n]=Looks.Preset(n);ApplyGlass();},false,"\uE777"));
     var reset=Button("还原布局",delegate{
        Looks.data.ResetLayout();Looks.Update();Open(0,null);
     });

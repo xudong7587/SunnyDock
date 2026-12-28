@@ -83,6 +83,86 @@ pub unsafe fn refresh(s: &Screen) -> u32 {
     60
 }
 
+// tests/LiveDock.ps1 starts a hidden /smoke process with a unique empty
+// profile. Log only the first successful submit for each new material.
+// QPC is shared with the caller's Stopwatch, including across processes.
+struct LiveLog {
+    file: fs::File,
+    last: Option<glass::Material>,
+}
+impl LiveLog {
+    fn open() -> Option<Self> {
+        let id = env::var("SUNNYDOCK_LIVE_TEST").ok()?;
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let dir = PathBuf::from(env::var_os("LOCALAPPDATA")?);
+        if dir.file_name()?.to_str()? != format!("SunnyDock-Live-{id}") {
+            return None;
+        }
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join("frames.txt"))
+            .ok()?;
+        Some(Self { file, last: None })
+    }
+}
+pub fn live_frame(material: glass::Material, pixels: &[u8]) {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::io::Write;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryPerformanceCounter(counter: *mut i64) -> i32;
+    }
+    thread_local! {
+        static LOG: std::cell::RefCell<Option<LiveLog>> = std::cell::RefCell::new(LiveLog::open());
+    }
+    LOG.with(|log| {
+        let mut slot = log.borrow_mut();
+        let Some(log) = slot.as_mut() else {
+            return;
+        };
+        if log.last == Some(material) {
+            return;
+        }
+        let mut qpc = 0;
+        if unsafe { QueryPerformanceCounter(&mut qpc) } == 0 {
+            return;
+        }
+        log.last = Some(material);
+        let pack = |v: glass::Finish, flag: u8| {
+            u64::from_le_bytes([
+                v.opacity,
+                v.frost,
+                v.highlight,
+                v.shadow,
+                v.refraction,
+                v.radius,
+                flag,
+                0x53,
+            ])
+        };
+        let dock = pack(material.dock, material.mode);
+        let widget = pack(material.button(), material.custom.is_some() as u8);
+        let mut digest = DefaultHasher::new();
+        digest.write(pixels);
+        let line = format!("{qpc} {dock:016x} {widget:016x} {:016x}\n", digest.finish());
+        let _ = log.file.write_all(line.as_bytes());
+    });
+}
+
+// Exercise the full refraction and colour path without a desktop read.
+pub fn sample_fixture(v: &mut View) {
+    let width = v.layout.board[2].round().max(1.) as usize;
+    v.r.set_edges(Some(backdrop::Edges {
+        top: (0..width)
+            .map(|i| 0x333344 + ((i / 8) % 32) as u32 * 0x010101)
+            .collect(),
+        bottom: vec![0x494a5e; width],
+    }));
+}
+
 // Uses a hidden layered window, the current layout and two sweeps across
 // the same row. Does not change pointer position, foreground, taskbar or pins.
 pub unsafe fn bench() -> bool {
@@ -107,6 +187,7 @@ pub unsafe fn bench() -> bool {
         let Some(mut v) = View::new(s, &model) else {
             return false;
         };
+        sample_fixture(&mut v);
         if !v.draw(true) {
             return false;
         }

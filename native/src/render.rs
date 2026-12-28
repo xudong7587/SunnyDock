@@ -12,6 +12,8 @@ use tiny_skia::{Color, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, T
 mod blit;
 mod faces;
 mod logo;
+mod optics;
+use crate::backdrop::Edges;
 mod texture;
 use faces::*;
 use texture::*;
@@ -26,6 +28,7 @@ struct Sprite {
     // Keeping the source alive prevents a recycled allocation from matching
     // a different Shell icon at the same address.
     _source: Option<Arc<Vec<u8>>>,
+    ink: Option<Pixmap>,
     master: Pixmap,
     rest: Option<Pixmap>,
 }
@@ -33,6 +36,9 @@ struct Sprite {
 pub struct Renderer {
     frame: Pixmap,
     board: Option<Plate>,
+    edges: Option<Edges>,
+    backing: Option<((crate::glass::Material, u8), Pixmap)>,
+    cutout: Option<Pixmap>,
     cache: HashMap<String, Sprite>,
 }
 
@@ -51,16 +57,7 @@ fn stamp(tile: &Tile, p: &Prefs, now: &DateTime<Utc>) -> u64 {
             }
         }
         if matches!(tile.key.as_str(), "cw" | "up" | "control") || tile.key.starts_with("tray:") {
-            (p.white, p.mode, p.quota_style).hash(&mut h);
-            for value in [
-                p.opacity,
-                p.widget_radius,
-                p.widget_opacity,
-                p.widget_highlight,
-                p.widget_shadow,
-            ] {
-                value.to_bits().hash(&mut h);
-            }
+            (p.white, p.quota_style).hash(&mut h);
             if tile.key == "cw" {
                 (p.quota, &p.reset).hash(&mut h);
             }
@@ -69,7 +66,20 @@ fn stamp(tile: &Tile, p: &Prefs, now: &DateTime<Utc>) -> u64 {
     h.finish()
 }
 
-fn sprite(tile: &Tile, p: &Prefs, now: &DateTime<Utc>, stamp: u64) -> Sprite {
+fn compose(backing: &Pixmap, ink: &Pixmap) -> Pixmap {
+    let mut dst = backing.clone();
+    dst.draw_pixmap(
+        PAD as i32,
+        PAD as i32,
+        ink.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    dst
+}
+
+fn sprite(tile: &Tile, p: &Prefs, now: &DateTime<Utc>, stamp: u64, backing: &Pixmap) -> Sprite {
     let mut face = Pixmap::new(SIDE, SIDE).unwrap();
     let custom = tile.art.as_deref().and_then(read_art);
     let glass = custom.is_none()
@@ -85,7 +95,7 @@ fn sprite(tile: &Tile, p: &Prefs, now: &DateTime<Utc>, stamp: u64) -> Sprite {
             "sunnydock:settings" => logo::settings(&mut face),
             "clock" => clock(&mut face, p.clock, now),
             "date" => calendar(&mut face, p.date, now),
-            "up" | "control" => button(&mut face, p, Some(tile.key == "control")),
+            "up" | "control" => mark(&mut face, p.white, tile.key == "control"),
             "cw" => quota(&mut face, p),
             _ => application(&mut face, tile, p),
         }
@@ -93,7 +103,12 @@ fn sprite(tile: &Tile, p: &Prefs, now: &DateTime<Utc>, stamp: u64) -> Sprite {
     Sprite {
         stamp,
         _source: tile.fallback.clone(),
-        master: with_shadow(&face, glass.then_some(p)),
+        master: if glass {
+            compose(backing, &face)
+        } else {
+            with_shadow(&face, None)
+        },
+        ink: glass.then_some(face),
         rest: None,
     }
 }
@@ -125,10 +140,23 @@ impl Renderer {
         Self {
             frame: Pixmap::new(1, 1).unwrap(),
             board: None,
+            edges: None,
+            backing: None,
+            cutout: None,
             cache: HashMap::new(),
         }
     }
 
+    pub fn set_edges(&mut self, new: Option<Edges>) -> bool {
+        match (&new, &self.edges) {
+            (None, None) => return false,
+            (Some(n), Some(o)) if !n.differs(o) => return false,
+            _ => {}
+        }
+        self.edges = new;
+        self.board = None;
+        true
+    }
     pub fn paint(
         &mut self,
         width: u32,
@@ -148,7 +176,7 @@ impl Renderer {
         let [x, y, w, h] = board;
         let style = Plate::style(h, prefs);
         if self.board.as_ref().map(|b| b.style) != Some(style) {
-            self.board = Some(Plate::new(style));
+            self.board = Some(Plate::new(style, self.edges.as_ref()));
         }
         self.board.as_ref().unwrap().blit(&mut self.frame, x, y, w);
         let ink = if prefs.white { 0xffffff } else { 0x0e1522 };
@@ -165,6 +193,45 @@ impl Renderer {
         if self.cache.len() > tiles.len() + 12 {
             self.cache.retain(|k, _| tiles.iter().any(|v| v.key == *k));
         }
+        // All default buttons share one base. Never ask GDI to rasterize
+        // the usage digits or regenerate a relief while dragging a slider.
+        let mut mat = prefs.material;
+        if mat.custom.is_none() {
+            mat.dock.opacity = 0;
+        } else {
+            mat.dock = crate::glass::Finish {
+                opacity: mat.dock.opacity,
+                frost: mat.dock.frost,
+                ..Default::default()
+            };
+        }
+        let key = (mat, prefs.icon_size);
+        if self.backing.as_ref().map(|v| v.0) != Some(key) {
+            let mut base = Pixmap::new(SIDE, SIDE).unwrap();
+            button(&mut base, prefs);
+            let backing = with_shadow(&base, Some(prefs));
+            // Source-over alone cannot make a manual tile clearer than
+            // the glass below it. Remove the excess only within its contour.
+            self.cutout = mat
+                .custom
+                .filter(|f| f.opacity < mat.dock.opacity)
+                .map(|f| {
+                    let mut mask = Pixmap::new(SIDE, SIDE).unwrap();
+                    let reduction = (mat.dock.film(mat.mode) - f.film(mat.mode))
+                        / (mat.dock.film(mat.mode) + 0.015);
+                    mask.fill(Color::from_rgba(0., 0., 0., reduction).unwrap());
+                    clip(&mut mask, button_radius(prefs));
+                    mask
+                });
+            for item in self.cache.values_mut() {
+                if let Some(ink) = &item.ink {
+                    item.master = compose(&backing, ink);
+                    item.rest = None;
+                }
+            }
+            self.backing = Some((key, backing));
+        }
+        let backing = &self.backing.as_ref().unwrap().1;
         let now = crate::local_now();
         for tile in tiles {
             if tile.size <= 0. {
@@ -173,9 +240,24 @@ impl Renderer {
             let id = stamp(tile, prefs, &now);
             if self.cache.get(&tile.key).map(|e| e.stamp) != Some(id) {
                 self.cache
-                    .insert(tile.key.clone(), sprite(tile, prefs, &now, id));
+                    .insert(tile.key.clone(), sprite(tile, prefs, &now, id, backing));
             }
             let item = self.cache.get_mut(&tile.key).unwrap();
+            if let (Some(_), Some(mask)) = (&item.ink, &self.cutout) {
+                let k = tile.size / UNIT;
+                self.frame.draw_pixmap(
+                    0,
+                    0,
+                    mask.as_ref(),
+                    &PixmapPaint {
+                        blend_mode: tiny_skia::BlendMode::DestinationOut,
+                        quality: FilterQuality::Bilinear,
+                        ..Default::default()
+                    },
+                    Transform::from_row(k, 0., 0., k, tile.x, tile.y),
+                    None,
+                );
+            }
             let margin = tile.size * PAD as f32 / UNIT;
             let side = tile.size + 2. * margin;
             let left = tile.x - margin;
@@ -267,24 +349,110 @@ fn line(dst: &mut Pixmap, a: (f32, f32), b: (f32, f32), width: f32, color: u32, 
 mod tests {
     use super::*;
     #[test]
+    fn ends_remain_symmetric_and_convex_at_all_scales() {
+        for height in [60, 95, 166, 213] {
+            for radius in [6, 15, 30] {
+                let mut p = Prefs::default();
+                p.material.dock.radius = radius;
+                p.material.dock.shadow = 0;
+                p.material.dock.opacity = 50;
+                let w = height * 5 + 3;
+                let edges = Edges {
+                    top: vec![0x809abc; w as usize],
+                    bottom: vec![0x273756; w as usize],
+                };
+                let board = Plate::new(Plate::style(height as f32, &p), Some(&edges));
+                let mut img = Pixmap::new(w, height).unwrap();
+                board.blit(&mut img, 0., 0., w as f32);
+                let mut last = height;
+                for y in 0..height {
+                    for x in 0..height {
+                        let a = img.pixel(x, y).unwrap();
+                        let b = img.pixel(w - 1 - x, y).unwrap();
+                        assert!(
+                            a.alpha().abs_diff(b.alpha()) <= 1,
+                            "asymmetry h={height} x={x} y={y}"
+                        );
+                    }
+                    let start = (0..height)
+                        .find(|x| img.pixel(*x, y).unwrap().alpha() >= 32)
+                        .unwrap();
+                    if y <= height / 2 {
+                        assert!(start <= last);
+                    } else {
+                        assert!(start >= last);
+                    }
+                    last = start;
+                }
+            }
+        }
+    }
+    #[test]
+    fn manual_film_responds_on_both_sides_of_dock_opacity() {
+        let mut p = Prefs {
+            icon_size: 40,
+            ..Default::default()
+        };
+        p.material.dock.opacity = 50;
+        let mut renderer = Renderer::new();
+        let tiles = [Tile {
+            key: "up".into(),
+            x: 40.,
+            y: 10.,
+            size: 40.,
+            ..Default::default()
+        }];
+        let mut last = 0;
+        for opacity in [5, 25, 50, 75, 100] {
+            p.material.custom = Some(crate::glass::Finish {
+                opacity,
+                ..p.material.dock
+            });
+            let image = renderer.paint(120, 60, [0., 0., 120., 60.], &tiles, &p);
+            let a = image[(40 * 120 + 60) * 4 + 3];
+            assert!(a > last, "opacity={opacity}, alpha={a}, previous={last}");
+            last = a;
+        }
+    }
+    #[test]
+    fn shared_glass_has_no_second_film_or_gradient() {
+        for mode in 0..3 {
+            let mut p = Prefs {
+                icon_size: 44,
+                ..Default::default()
+            };
+            p.material.mode = mode;
+            let mut plain = Pixmap::new(SIDE, SIDE).unwrap();
+            button(&mut plain, &p);
+            let with_edge = with_shadow(&plain, Some(&p));
+            for y in 50..150 {
+                for x in 50..150 {
+                    assert_eq!(with_edge.pixel(x + PAD, y + PAD).unwrap().alpha(), 0);
+                }
+            }
+            assert!(plain.pixels().iter().any(|px| px.alpha() > 8));
+            let mut custom = p.material.dock;
+            custom.opacity = 75;
+            p.material.custom = Some(custom);
+            button(&mut plain, &p);
+            assert!(plain.pixel(100, 100).unwrap().alpha() > 40);
+        }
+    }
+    #[test]
     fn only_the_mark_is_recessed() {
         for white in [false, true] {
             let p = Prefs {
                 white,
-                widget_highlight: 33.,
-                widget_opacity: 18.,
-                opacity: 8.,
-                widget_radius: 15.,
-                widget_shadow: 12.,
+                icon_size: 44,
                 ..Default::default()
             };
             let mut plain = Pixmap::new(SIDE, SIDE).unwrap();
-            button(&mut plain, &p, None);
+            button(&mut plain, &p);
             let plain = with_shadow(&plain, Some(&p));
             for control in [false, true] {
                 let mut marked = Pixmap::new(SIDE, SIDE).unwrap();
-                button(&mut marked, &p, Some(control));
-                let marked = with_shadow(&marked, Some(&p));
+                mark(&mut marked, p.white, control);
+                let marked = compose(&plain, &marked);
                 let mut differences = 0;
                 for (i, (a, b)) in plain.pixels().iter().zip(marked.pixels()).enumerate() {
                     if a == b {

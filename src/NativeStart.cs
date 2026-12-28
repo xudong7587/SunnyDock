@@ -80,6 +80,10 @@ internal static partial class NativeTools {
             }
             if(stop.WaitOne(0)){app.Shutdown();return;}
             ResidentStart=true;
+            // Only the standalone Start host paints a stationary layered
+            // window. Avoid a permanent GPU render context and its staging
+            // textures here. Dock animation, Settings and Studio run apart.
+            System.Windows.Media.RenderOptions.ProcessRenderMode=RenderMode.SoftwareOnly;
             // One AppsFolder scan supplies the menu and its original art.
             // Studio's broader desktop/registry index lives in its own host.
             StartPrograms.Watch();
@@ -157,25 +161,76 @@ internal static partial class NativeTools {
 partial class SunnyStart {
     static DispatcherTimer idleRelease;
     static long nextRelease;
-    static int openings;
     // WPF retains unmanaged image and composition resources until finalization.
     // Request one background collection after a burst, away from the input
     // path. Keep the menu, HWND, decoded icons and clean layout alive.
     static void AfterStartHidden(){
         if(!NativeTools.ResidentStart)return;
         if(idleRelease==null){
-            idleRelease=new DispatcherTimer(DispatcherPriority.ApplicationIdle){Interval=TimeSpan.FromSeconds(3)};
+            idleRelease=new DispatcherTimer(DispatcherPriority.ApplicationIdle);
             idleRelease.Tick+=delegate{
                 idleRelease.Stop();
-                if(active!=null||!NativeTools.ResidentStart||openings<3||DateTime.UtcNow.Ticks<nextRelease)return;
-                nextRelease=DateTime.UtcNow.AddSeconds(45).Ticks;
-                openings=0;
+                if(active!=null||!NativeTools.ResidentStart)return;
+                MenuSnapshot.ReleaseIdlePixels();
+                long wait=nextRelease-DateTime.UtcNow.Ticks;
+                if(wait>0){
+                    idleRelease.Interval=TimeSpan.FromTicks(wait);
+                    idleRelease.Start();return;
+                }
+                nextRelease=DateTime.UtcNow.AddSeconds(20).Ticks;
                 GC.Collect(2,GCCollectionMode.Forced,false);
             };
         }
-        openings++;idleRelease.Stop();idleRelease.Start();
+        idleRelease.Stop();
+        idleRelease.Interval=TimeSpan.FromSeconds(6);
+        idleRelease.Start();
     }
     static Rect nativeArea;
+    static bool primed;
+    static Window warming;
+    static void EndWarmFrame(){
+        var window=warming;
+        warming=null;
+        if(window==null)return;
+        var page=window.Content as SunnyStart;
+        window.Hide();
+        if(page!=null){
+            page.surfaces.Opacity=0;
+            if(page.glassMenu){
+                page.menuGlass.Background=System.Windows.Media.Brushes.Transparent;
+                page.menuGlass.Effect=null;
+            }
+        }
+        window.IsHitTestVisible=true;
+        if(!SetAttribute(new WindowInteropHelper(window).Handle,Cloak,0))
+            window.Close();
+    }
+    static void PrimeFirstPage(){
+        var page=standby;
+        var window=host;
+        if(primed||active!=null||page==null||window==null||window.IsVisible||page.Parent!=null)return;
+        primed=true;
+        // Render the first page once under the compositor's cloak, with a
+        // synthetic background. No activation, input, or desktop read.
+        // If cloaking is unavailable, keep the existing detached warm-up.
+        var hwnd=new WindowInteropHelper(window).Handle;
+        if(!SetAttribute(hwnd,Cloak,1))return;
+        warming=window;
+        try{
+            window.ShowActivated=false;window.IsHitTestVisible=false;
+            window.Width=nativeArea.Width;window.Height=nativeArea.Height;
+            window.Left=nativeArea.Left;window.Top=nativeArea.Top;
+            page.surfaces.Opacity=1;
+            if(page.glassMenu){
+                page.menuGlass.Background=BrushOf("#FF97A4B6");
+                page.RefreshCoating();
+            }
+            window.Content=page;
+            window.Show();
+            window.UpdateLayout();
+            window.Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(EndWarmFrame));
+        }catch{EndWarmFrame();throw;}
+    }
     static int warmTicket;
     // This host needs no transparent Dock owner. Settings previews and the
     // original standalone shell still have owners and are left untouched.
@@ -186,6 +241,7 @@ partial class SunnyStart {
     [DllImport("user32.dll",EntryPoint="SetWindowPos")]
     static extern bool MoveHiddenHost(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
     internal static void PrepareNativeWindow(Screen screen,int top,bool open){
+        EndWarmFrame();
         var window=MenuWindow();
         var handle=new WindowInteropHelper(window).EnsureHandle();
         // Position the hidden HWND on the target monitor before asking WPF
@@ -222,8 +278,13 @@ partial class SunnyStart {
             ClearStandby();
             await DecodeFirstPage(found);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            if(NativeTools.ResidentStart&&ticket==warmTicket&&active==null&&found==cache)
+            if(NativeTools.ResidentStart&&ticket==warmTicket&&active==null&&found==cache){
                 WarmLayout(nativeArea);
+                // Drop temporary catalog and decode allocations after preload.
+                AfterStartHidden();
+                await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+                if(NativeTools.ResidentStart&&ticket==warmTicket&&active==null)PrimeFirstPage();
+            }
         }catch(Exception ex){Shell.Log("Start preload: "+ex.GetType().Name);}
     }
 }

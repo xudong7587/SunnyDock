@@ -116,6 +116,14 @@ public partial class Settings {
         DockChecks.Check(demo.Background is ImageBrush&&buttons.Count>0&&buttons.All(b=>
             Math.Abs(b.Radius-f.radius*37.0/40)<.01&&Math.Abs(b.FilmOpacity-film)<.001),
             "widget glass preview applies radius and film to default buttons");
+        if(!Looks.data.manualWidgetGlass){
+            DockChecks.Check(buttons.All(b=>b.Background==Brushes.Transparent&&b.FilmOpacity==0&&
+                b.SurfaceLight==null&&b.Effect==null&&b.BorderBrush==demo.BorderBrush),
+                "shared glass uses only the Dock rim without tint or glyph shadow");
+            var sample=(GlassPlate)QuotaStyle.Preview(0,40);
+            DockChecks.Check(sample.Background==Brushes.Transparent&&sample.FilmOpacity==0&&
+                !((QuotaFace)sample.Child).LightInk,"glass quota sample uses the chooser background");
+        }
     }
 
     internal async Task CheckWidgetGlass(bool render){
@@ -128,14 +136,20 @@ public partial class Settings {
         string[] sliders={"不透明度","雾化程度","边缘折射","镜面高光","投影强度","圆角半径"};
         Func<Finish,int[]> values=f=>new[]{f.opacity,f.frost,f.refraction,f.highlight,f.shadow,f.radius};
         try{
-            d.mode=0;d.manualWidgetGlass=false;d.widgetGlass=null;
+            d.mode=0;
             var dock=values(Looks.Now);
-            var initial=values(Looks.WidgetFinish);
+            var defaults=new[]{32,0,10,33,12,15};
             editWidgetGlass=false;Open(2,null);
             WidgetKey("默认按钮玻璃");
             await WaitForWidgetPaint();
-            DockChecks.Check(page==2&&editWidgetGlass&&initial[0]==Math.Min(100,dock[0]+10)&&
-                sliders.All(s=>!WidgetControl(content,s).IsEnabled),"widget glass follows Dock by default");
+            DockChecks.Check(d.manualWidgetGlass&&values(Looks.WidgetFinish).SequenceEqual(defaults)&&
+                sliders.All(s=>WidgetControl(content,s).IsEnabled),"fresh widget glass has independent controls");
+            CheckWidgetPreview();
+            WidgetKey("还原跟随");
+            await WaitForWidgetPaint();
+            var initial=values(Looks.WidgetFinish);
+            DockChecks.Check(page==2&&editWidgetGlass&&initial.SequenceEqual(dock)&&
+                sliders.All(s=>!WidgetControl(content,s).IsEnabled),"widget glass explicitly follows Dock");
             CheckWidgetPreview();
             if(render)DockChecks.Save((Visual)Content,652,600,"widget-glass-follow.png");
 
@@ -157,6 +171,8 @@ public partial class Settings {
             if(render)DockChecks.Save((Visual)Content,652,600,"widget-glass-manual.png");
 
             WidgetKey("跟随 Dock");
+            await WaitForWidgetPaint();
+            CheckWidgetPreview();
             DockChecks.Check(!d.manualWidgetGlass&&d.widgetGlass==manual&&
                 values(Looks.WidgetFinish).SequenceEqual(initial),"follow retains custom values");
             WidgetKey("手动调节");
@@ -168,7 +184,7 @@ public partial class Settings {
             CheckWidgetPreview();
             WidgetKey("还原默认");
             await WaitForWidgetPaint();
-            DockChecks.Check(d.manualWidgetGlass&&values(d.widgetGlass).SequenceEqual(new[]{18,0,10,33,12,15})&&
+            DockChecks.Check(d.manualWidgetGlass&&values(d.widgetGlass).SequenceEqual(defaults)&&
                 values(Looks.Now).SequenceEqual(dock),"restore default button glass without changing Dock");
             CheckWidgetPreview();
             if(render)DockChecks.Save((Visual)Content,652,600,"widget-glass-default.png");
@@ -181,6 +197,9 @@ public partial class Settings {
             WidgetKey("默认按钮玻璃");WidgetKey("手动调节");
             WidgetKey("不透明度",Key.Left);WidgetKey("雾化程度",Key.Left);
             DockChecks.Check(d.widgetGlass.opacity==45&&d.widgetGlass.frost==72,"frosted widget slider minima");
+            WidgetKey("还原默认");
+            DockChecks.Check(values(d.widgetGlass).SequenceEqual(new[]{45,72,10,33,12,15}),
+                "restoring widget defaults respects frosted minima");
             Open(0,null);
             DockChecks.Check(!editWidgetGlass,"leaving widgets clears the glass subpage");
             Console.WriteLine("PASS Widget glass navigation, live preview, manual sliders, follow, reset and limits");

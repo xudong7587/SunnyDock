@@ -10,14 +10,15 @@ public partial class Looks {
     public int quotaStyle; // 0 glass, 1 silver, 2 graphite
 
     internal static Finish WidgetPreset(){
-        return new Finish{opacity=18,frost=0,highlight=33,shadow=12,refraction=10,radius=15};
+        return new Finish{opacity=32,frost=0,highlight=33,shadow=12,refraction=10,radius=15};
     }
 
     internal static Finish WidgetFinish {
         get {
             if(data.manualWidgetGlass&&data.widgetGlass!=null)return data.widgetGlass;
             var f=Now;
-            return new Finish{opacity=Math.Min(100,f.opacity+10),frost=f.frost,highlight=f.highlight,
+            // The editor can use this copy to seed the first manual adjustment.
+            return new Finish{opacity=f.opacity,frost=f.frost,highlight=f.highlight,
                 shadow=f.shadow,refraction=f.refraction,radius=f.radius};
         }
     }
@@ -49,8 +50,7 @@ internal sealed class WidgetMaterial {
     ImageBrush coating;
     int lightLevel=-1;
     Brush light;
-    // Broad grazing reflection, then a soft contact shade. A stroked
-    // perimeter on a small transparent button reads as a white outline.
+    // Only a manually tuned surface has its own highlight.
     static Brush GlassLight(int highlight){
         if(highlight<=0)return null;
         double k=Math.Sqrt(highlight*.01);
@@ -67,10 +67,11 @@ internal sealed class WidgetMaterial {
         var f=Looks.WidgetFinish;
         var basis=Looks.Now;
         int mode=Looks.data.mode;
-        double overlay=Glass.WidgetFilm(basis,f,mode);
-        bool custom=Looks.data.manualWidgetGlass;
-        if(lightLevel!=f.highlight){lightLevel=f.highlight;light=GlassLight(lightLevel);}
-        var shadow=custom?Shadow(f):dock.Effect;
+        bool custom=Looks.data.manualWidgetGlass&&Looks.data.widgetGlass!=null;
+        double overlay=custom?Glass.WidgetFilm(basis,f,mode):0;
+        if(custom&&lightLevel!=f.highlight){lightLevel=f.highlight;light=GlassLight(lightLevel);}
+        var shadow=custom?Shadow(f):null;
+        var rim=custom?Brushes.Transparent:dock.BorderBrush;
         bool separate=custom&&(f.frost!=basis.frost||f.refraction!=basis.refraction||f.highlight!=basis.highlight);
         if(!separate){coating=null;previous=null;}
         else{
@@ -87,12 +88,12 @@ internal sealed class WidgetMaterial {
                 coating=lens.Snapshot();previous=key;
             }
         }
-        // ReliefGlyph owns the engraved symbols. Their backing glass uses
-        // the same finish as every other button in both Dock and preview.
+        // With a shared surface only the Dock's rim is repeated. A shadow
+        // on a transparent plate would also cast the engraved glyph's shape.
         foreach(var button in buttons){
             button.Background=coating??(Brush)Brushes.Transparent;
-            button.BorderBrush=Brushes.Transparent;
-            button.SurfaceLight=light;
+            button.BorderBrush=rim;
+            button.SurfaceLight=custom?light:null;
             button.Radius=f.radius*scale;
             button.Effect=shadow;
             button.FilmOpacity=overlay;

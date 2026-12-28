@@ -1,4 +1,6 @@
+use super::optics::{spectrum, Lens, Ray};
 use super::{centered, scaled, Pixmap, Prefs, Tile, PAD, SIDE, UNIT};
+use crate::{backdrop::Edges, glass::Finish};
 use std::{fs::File, io::BufReader, path::Path};
 
 pub(super) fn sat(x: f32) -> f32 {
@@ -31,13 +33,40 @@ fn fade(p: &mut [u8], coverage: f32) {
 
 // The shoulder eases into each straight side, following the Dock's 2.35
 // superellipse. Distances are in pixels, so the AA fringe stays one pixel.
+// Normalize a corner by its longest axis. The distance and the normal
+// depend only on the ratio, so the expensive powers are evaluated once.
+pub(super) fn corner(dx: f32, dy: f32) -> (f32, f32, f32) {
+    static TABLE: std::sync::OnceLock<[(f32, f32, f32); 1025]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let t = i as f32 / 1024.;
+            let g = t.powf(1.35);
+            let n = 1. / (1. + g * g).sqrt();
+            ((1. + t * g).powf(1. / 2.35), n, n * g)
+        })
+    });
+    let hi = dx.max(dy);
+    let t = (dx.min(dy) / hi) * 1024.;
+    let i = (t as usize).min(1023);
+    let f = t - i as f32;
+    let (a, b, c) = table[i];
+    let (x, y, z) = table[i + 1];
+    let size = hi * (a + (x - a) * f);
+    let major = b + (y - b) * f;
+    let minor = c + (z - c) * f;
+    if dx > dy {
+        (size, major, minor)
+    } else {
+        (size, minor, major)
+    }
+}
 pub(super) fn depth(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     let dx = x.min(w - x);
     let dy = y.min(h - y);
     if dx >= r || dy >= r {
         return dx.min(dy);
     }
-    r - ((r - dx).powf(2.35) + (r - dy).powf(2.35)).powf(1. / 2.35)
+    r - corner(r - dx, r - dy).0
 }
 pub(super) fn clip(surface: &mut Pixmap, r: f32) {
     for (i, p) in surface.data_mut().chunks_exact_mut(4).enumerate() {
@@ -47,35 +76,38 @@ pub(super) fn clip(surface: &mut Pixmap, r: f32) {
     }
 }
 pub(super) struct Plate {
-    pub style: [i32; 6],
+    pub style: (i32, u8, Finish),
+    mid: i32,
     pixels: Pixmap,
     cap: i32,
     pad: i32,
 }
 impl Plate {
-    pub fn style(height: f32, p: &Prefs) -> [i32; 6] {
-        [
+    pub fn style(height: f32, p: &Prefs) -> (i32, u8, Finish) {
+        (
             height.round().max(1.) as i32,
-            p.mode,
-            p.opacity.round() as i32,
-            p.highlight.round() as i32,
-            p.shadow.round() as i32,
-            p.radius.round() as i32,
-        ]
+            p.material.mode,
+            p.material.dock,
+        )
     }
-    pub fn new(style: [i32; 6]) -> Self {
-        let [height, mode, opacity, highlight, shadow, radius] = style;
+    pub fn new(style: (i32, u8, Finish), edges: Option<&Edges>) -> Self {
+        let (height, mode, f) = style;
         let h = height as f32;
         let scale = h / 60.;
         let pad = (h * 0.23).ceil() as i32;
         let cap = pad + (height + 1) / 2;
-        let mid = if mode == 2 { 256 } else { 1 };
+        let lens = Lens::new(f, mode, scale);
+        let diffuse = edges.map(|e| lens.diffuse(e));
+        let span = diffuse.as_ref().map_or(h * 7., |e| e.top.len() as f32);
+        let mid = if mode == 2 || diffuse.is_some() {
+            384
+        } else {
+            1
+        };
         let w = (2 * cap + mid) as u32;
         let mut pixels = Pixmap::new(w, (height + 2 * pad) as u32).unwrap();
-        let r = (radius as f32 * 1.19 * scale).clamp(0., h * 0.5);
-        let shine = sat(highlight as f32 * 0.01).sqrt();
-        let shade = sat(shadow as f32 * 0.01).sqrt();
-        let alpha = sat(opacity as f32 * 0.01) * if mode == 1 { 0.78 } else { 0.53 };
+        let r = (f.radius as f32 * 1.19 * scale).min(h * 0.5);
+        let shade = (f.shadow as f32 * 0.01).sqrt();
         let content = w as f32 - 2. * pad as f32;
         for (i, p) in pixels.data_mut().chunks_exact_mut(4).enumerate() {
             let x = (i as u32 % w) as f32 + 0.5 - pad as f32;
@@ -87,41 +119,37 @@ impl Plate {
                 over(
                     p,
                     0x0b1323,
-                    shade * 0.26 * (-distance * distance / 36.).exp() * sat(0.5 - d),
+                    shade
+                        * 0.26
+                        * super::optics::attenuation(distance * distance / 36.)
+                        * sat(0.5 - d),
                 );
                 if d <= -0.5 {
                     continue;
                 }
             }
-            let u = sat((x - h * 0.5) / mid as f32);
-            let mut fill = mix(0xf6faff, 0xe2e8f0, v);
-            if mode == 2 {
-                fill = mix(mix(0xbca9f5, 0x71e7dc, v), mix(0xf4add9, 0x79bdff, v), u);
-            }
-            let aa = sat(0.5 + d);
-            let base = match mode {
-                1 => 0.35 + alpha * 0.65,
-                2 => 0.36 + alpha * 0.5,
-                _ => alpha,
+            // Preserve physical x at each end. Stretch only the flat middle.
+            let end = (cap - pad) as f32;
+            let sample_x = if x < end {
+                x
+            } else if x >= content - end {
+                span - (content - x)
+            } else {
+                end + (x - end) / mid as f32 * (span - 2. * end)
             };
-            over(p, fill, aa * base);
-            let dist = d.max(0.) / scale;
-            let weight = (v - 0.5).abs() * 2.;
-            let reflection = (-dist * 1.55).exp();
-            let rim = (-(dist - 0.3).powi(2) / 0.24).exp();
-            over(
-                p,
-                0xffffff,
-                aa * shine * (weight * (rim * 0.41 + reflection * 0.22) + 0.035 * (1. - v)),
-            );
-            over(
-                p,
-                0x10203a,
-                aa * shine
-                    * ((1. - weight) * 0.40 * rim + 0.07 * (-(dist - 1.9).powi(2) / 1.5).exp()),
-            );
+            let aa = sat(0.5 + d);
+            let ray = Ray::new(x, y, content, h, r, scale);
+            let (color, transmission) = ray.transmitted(&lens, v, sample_x, h, diffuse.as_ref());
+            over(p, color, aa * transmission);
+            if mode == 2 {
+                over(p, spectrum(sat(sample_x / span), v), aa * 0.34);
+            }
+            let sheen = lens.gloss * lens.gloss * (0.038 * (1. - v) + 0.012);
+            over(p, 0xffffff, aa * (lens.film + (1. - lens.film) * sheen));
+            ray.rim(p, &lens, aa);
         }
         Self {
+            mid,
             style,
             pixels,
             cap,
@@ -141,6 +169,8 @@ impl Plate {
             return;
         }
         let columns = (right - left - 2 * cap).max(1);
+        let clear = self.style.1 == 0 && self.style.2.frost == 0;
+        let shoulder = self.style.0 * 11 / 60 + 2;
         // Copy the rounded caps at 1:1. Only the flat stretch between them
         // changes width while magnifying icons.
         for row in top.max(0)..(top + self.pixels.height() as i32).min(dh) {
@@ -160,9 +190,17 @@ impl Plate {
                 let k = ((stride - right + b) * 4) as usize;
                 rhs.copy_from_slice(&data[k..k + rhs.len()]);
             }
-            if self.style[1] == 2 {
+            let y = row - top - self.pad;
+            // On clear glass only the shoulders refract the background.
+            // Keep the uncoloured centre on the fast scanline path.
+            if self.mid != 1
+                && !(clear
+                    && (y < 0
+                        || y >= self.style.0
+                        || (y >= shoulder && y < self.style.0 - shoulder)))
+            {
                 for (n, c) in middle.chunks_exact_mut(4).enumerate() {
-                    let col = (a + n as i32 - left - cap) * 256 / columns;
+                    let col = (a + n as i32 - left - cap) * self.mid / columns;
                     let k = ((self.cap + col) * 4) as usize;
                     c.copy_from_slice(&data[k..k + 4]);
                 }
@@ -282,7 +320,6 @@ pub(super) fn application(dst: &mut Pixmap, t: &Tile, p: &Prefs) {
             > area as f32 * 0.85
             && img.width().min(img.height()) as f32 >= 0.9 * img.width().max(img.height()) as f32;
         if t.key.starts_with("tray:") {
-            super::faces::button(dst, p, None);
             centered(dst, &img, 158.);
             return;
         }
@@ -339,8 +376,8 @@ pub(super) fn gradient(dst: &mut Pixmap, a: u32, b: u32) {
 pub(super) fn with_shadow(src: &Pixmap, glass: Option<&Prefs>) -> Pixmap {
     let n = (SIDE + 2 * PAD) as usize;
     let mut dst = Pixmap::new(n as u32, n as u32).unwrap();
-    let opacity = glass.map_or(0.31, |p| 0.0046 * p.widget_shadow);
-    let radius = glass.map(|p| (p.widget_radius * 1.19 * 5.).clamp(1., 100.));
+    let opacity = glass.map_or(0.31, |p| 0.0046 * p.material.button().shadow as f32);
+    let radius = glass.map(super::button_radius);
     if opacity > 0. {
         let mut tmp = vec![0u8; n * n];
         for (y, row) in src.data().chunks_exact(4 * SIDE as usize).enumerate() {

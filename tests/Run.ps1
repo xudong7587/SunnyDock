@@ -7,6 +7,7 @@ try {
     Set-Location -LiteralPath $root
     $checks=@('Optics')
     if(!$OpticsOnly){
+        $checks+='LiveGlass'
         if($Render){$checks+='Render'}else{$checks+='Layout'}
         if($Icons){$checks+='Icons';$checks+='StarterUpgrade'}
         if($Catalog){$checks+='Catalog'}

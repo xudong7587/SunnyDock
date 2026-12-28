@@ -1,9 +1,25 @@
 using System;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+
+public static partial class Glass {
+    internal sealed partial class Optics {
+        // Actual element strides and array sizes retained by the shared map,
+        // excluding headers and transient input, blur and output buffers.
+        internal int GeometryBytes {
+            get{
+                int bytes=rays.Length*Marshal.SizeOf(typeof(Sample));
+                if(interior==null)return bytes;
+                if(interior.tint!=null)return bytes+interior.tint.Length*Marshal.SizeOf(typeof(Tint));
+                return bytes+Buffer.ByteLength(interior.offset)+Buffer.ByteLength(interior.gain)+Buffer.ByteLength(interior.alpha);
+            }
+        }
+    }
+}
 
 // Small in-memory fixtures only. No application window, desktop source,
 // installed configuration, real-time polling or synthetic system input.
@@ -50,7 +66,7 @@ internal static class OpticsCheck {
             var finish=Looks.Preset(style);
             var box=new Backdrop.Box{left=-720,right=0,bottom=367};
             var raw=DesktopFrame.Read(box);
-            var regular=Glass.Optics.ForSnapshot(finish,style,331,177);
+            var regular=new Glass.Optics(finish,style,331,177);
             var once=Glass.Optics.ForSnapshot(finish,style,331,177);
             int x,y;
             DockChecks.Check(regular.Render(raw,box.W,box.H)&&once.RenderMenu(raw,box.W,box.H),
@@ -63,6 +79,40 @@ internal static class OpticsCheck {
                 "released menu buffers must not change snapshot pixels");
         }
         Console.WriteLine("PASS cleared menu buffers, exclusive ownership, frozen pixels and contrast for all materials");
+    }
+    static double FrameTime(Glass.Optics map,int[] data,int w,int h){
+        const int count=5;
+        var timer=Stopwatch.StartNew();
+        for(int i=0;i<count;i++){
+            map.Invalidate();
+            map.Render(data,w,h);
+        }
+        return timer.Elapsed.TotalMilliseconds/count;
+    }
+    static void CompareGeometry(Finish f,int mode,int width,int height,bool report){
+        var original=new Glass.Optics(f,mode,width,height);
+        var compact=Glass.Optics.ForSnapshot(f,mode,width,height);
+        int w=width+23,h=height+11;
+        var data=new int[w*h];
+        for(int i=0;i<data.Length;i++)data[i]=unchecked(i*73856093^(i>>4)*19349663);
+        original.Render(data,w,h);compact.Render(data,w,h);
+        DockChecks.Check(Read(original.Snapshot()).SequenceEqual(Read(compact.Snapshot())),
+            "lossless menu optics "+mode+" "+width+"x"+height);
+        if(!report)return;
+        DockChecks.Check(compact.GeometryBytes<original.GeometryBytes*(mode==2?.65:.25),
+            "menu geometry size "+mode);
+        Console.WriteLine("PASS menu {0} full/compact arrays {1}/{2} bytes, warm render {3:F2}/{4:F2} ms",
+            mode,original.GeometryBytes,compact.GeometryBytes,
+            FrameTime(original,data,w,h),FrameTime(compact,data,w,h));
+    }
+    internal static int MenuGeometry(){
+        foreach(int mode in new[]{0,1,2}){
+            CompareGeometry(Looks.StartPreset(mode),mode,1108,706,true);
+            var edge=new Finish{radius=30,frost=0,highlight=100,refraction=100};
+            CompareGeometry(edge,mode,313,159,false);
+            CompareGeometry(edge,mode,19,23,false);
+        }
+        return 0;
     }
     static void CheckDirectGlass(){
         var panel=new GlassPlate(12,true);
@@ -88,6 +138,7 @@ internal static class OpticsCheck {
         CheckDirectGlass();
         DockChecks.Check(CaptureCheck.Run()==0,"one-shot glass");
         CheckMenuBuffers();
+        MenuGeometry();
         SunnyStart.MeasureSnapshotCost();
         const int width=164,height=60;
         var pixels=new int[width*height];

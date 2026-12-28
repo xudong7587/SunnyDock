@@ -100,6 +100,10 @@ partial class SunnyStart {
     // slider issues an additional screen read.
     sealed class MenuSnapshot {
         static readonly DesktopFrame.PixelSlot rawPixels=new DesktopFrame.PixelSlot();
+        internal static void ReleaseIdlePixels(){
+            rawPixels.Release();
+            Glass.Optics.ReleaseIdlePixels();
+        }
         readonly Backdrop.Box area;
         readonly int width,height;
         readonly bool preview;

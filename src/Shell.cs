@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 using Screen=System.Windows.Forms.Screen;
 using Forms=System.Windows.Forms;
 using System.Text;
-[assembly:System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.2.2.0")]
 [assembly:System.Reflection.AssemblyTitle("SunnyDock")]
 [assembly:System.Reflection.AssemblyCompany("xudong7587")]
 
@@ -344,7 +344,7 @@ public partial class Looks {
     rightOrder=new List<string>{"up","control","cw","clock","date"};
  }
  internal static Looks NewDesign(){
-    var design=new Looks{primaryOnly=true,clock=2,date=2,manualWidgetGlass=false,quotaStyle=0};
+    var design=new Looks{primaryOnly=true,clock=2,date=2,manualWidgetGlass=true,widgetGlass=WidgetPreset(),quotaStyle=0};
     design.ResetLayout();
     design.ResetFavoriteSpacing();
     foreach(string id in new[]{"up","control","clock","date"})

@@ -15,8 +15,12 @@ internal static class QuotaStyle {
     internal static FrameworkElement Preview(int style,double size){
         if(style!=0)return Fixed(style,size,true);
         var f=Looks.WidgetFinish;
-        // A local sample on a blue background keeps the three choices
-        // comparable without creating any subscribers to the quota timer.
+        // The chooser has a pale background. Keep it visible through the
+        // shared glass and use dark ink for contrast on the card.
+        if(!Looks.data.manualWidgetGlass)return new GlassPlate(f.radius*size/40,false){
+            Width=size,Height=size,Background=Brushes.Transparent,BorderBrush=Glass.Rim(f),
+            Child=new QuotaFace(true){Width=size*.9,Height=size*.9,LightInk=false}};
+        // A separate sample background makes manual opacity changes visible.
         return new GlassPlate(f.radius*size/40,false){Width=size,Height=size,
             Background=new LinearGradientBrush(Color.FromRgb(105,166,224),Color.FromRgb(53,85,156),65),
             BorderBrush=Glass.Rim(f),FilmOpacity=Glass.Film(f,Looks.data.mode),

@@ -45,14 +45,14 @@ public static class IconStore {
        var bmp=BitmapSource.Create(w,h,96,96,PixelFormats.Pbgra32,null,buf,w*4);bmp.Freeze();return bmp;
     }
  }
- static string Asset(string key){
+ internal static string Asset(string key){
     if(String.IsNullOrEmpty(key))return null;
     string name=LocalStudio.AssetFor(key);
     if(String.IsNullOrEmpty(name)||name.IndexOfAny(invalidName)>=0)return null;
     return name;
  }
  public static BitmapSource Get(string key){return Load(Asset(key));}
- static BitmapSource Load(string name){
+ internal static BitmapSource Load(string name){
     if(name==null)return null;
     BitmapSource src;
     lock(images)if(images.TryGetValue(name,out src))return src;
@@ -63,12 +63,15 @@ public static class IconStore {
        if(decoded==null)return null;
        lock(images){
           if(images.TryGetValue(name,out src))return src;
-          if(images.Count>=Capacity)images.Remove(age.Dequeue());
+          // StartIconCache already owns the active page. This smaller FIFO
+          // only deduplicates shared theme assets across nearby requests.
+          if(images.Count>=(NativeTools.ResidentStart?32:Capacity))images.Remove(age.Dequeue());
           age.Enqueue(name);return images[name]=decoded;
        }
     }catch{return null;}
  }
  internal static Task Preload(IEnumerable<string> keys){
+    if(NativeTools.ResidentStart)return StartIconCache.Preload(keys);
     // Resolve aliases on the UI dispatcher. Only immutable asset names
     // cross into the worker, and only frozen images cross back.
     var batch=new List<string>();

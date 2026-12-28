@@ -17,6 +17,15 @@ internal sealed class IconFrame {
     internal static IconFrame Get(BitmapSource src,bool theme){
         return theme?themes.GetValue(src,s=>Read(s,true)):originals.GetValue(src,s=>Read(s,false));
     }
+    // Keep just the fitted display copy in the resident menu. The same
+    // frame metadata is needed later to draw the tile and its backing.
+    internal static BitmapSource MenuOriginal(BitmapSource src){
+        if(src==null)return null;
+        var frame=Read(src,false);
+        if(frame.Image==src||!frame.Image.IsFrozen)return src;
+        originals.Add(frame.Image,frame);
+        return frame.Image;
+    }
     [ThreadStatic] static byte[] scratch;
     static IconFrame Read(BitmapSource src,bool theme){
         int w=src.PixelWidth,h=src.PixelHeight;

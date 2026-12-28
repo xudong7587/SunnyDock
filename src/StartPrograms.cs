@@ -62,6 +62,7 @@ internal sealed class StartProgram {
         MessageBox.Show("无法启动 "+Name+"，请确认应用仍已安装。","SunnyDock",MessageBoxButton.OK,MessageBoxImage.Information);
     }
     public FrameworkElement Icon(double size){
+        if(NativeTools.ResidentStart)return StartIconCache.Icon(this,size);
         string uri=MenuKey;
         var theme=IconStore.Get(uri);
         string art=uri;
@@ -69,10 +70,13 @@ internal sealed class StartProgram {
         if(theme==null){theme=IconStore.Get(Key);art=Key;}
         if(theme!=null)return AppArtwork.Create(art,theme,size,false,true);
         ImageSource src=Artwork;
-        if(src==null)return new TextBlock{Text=Name.Substring(0,1),Width=size,Height=size,
-            FontSize=size*.68,TextAlignment=TextAlignment.Center,Foreground=Brushes.DimGray};
+        if(src==null)return Initial(size);
         return AppArtwork.Create(Key,src,size,Looks.data.frames,
             String.Equals(Key,Shell.Exe,StringComparison.OrdinalIgnoreCase));
+    }
+    internal FrameworkElement Initial(double size){
+        return new TextBlock{Text=Name.Substring(0,1),Width=size,Height=size,
+            FontSize=size*.68,TextAlignment=TextAlignment.Center,Foreground=Brushes.DimGray};
     }
 }
 
@@ -220,6 +224,21 @@ internal static class StartPrograms {
             rows.Add(new StartProgram{Id="shortcut:"+file.FullName.ToLowerInvariant(),Name=pair.Key,
                 Key=file.FullName.ToLowerInvariant(),Shortcut=file.FullName,Added=file.CreationTime});
         }
+        // The resident menu needs only launch metadata here. Its first page,
+        // favorites and virtualized rows request artwork as needed.
+        if(!NativeTools.ResidentStart)LoadOriginals(rows);
+        SeparateShortcuts(rows);
+        rows.Sort(delegate(StartProgram x,StartProgram y){return StringComparer.CurrentCultureIgnoreCase.Compare(x.Name,y.Name);});
+        return rows;
+    }
+    // Only called on an STA worker, including for a missing theme file.
+    internal static ImageSource ReadOriginal(StartProgram app){
+        string uri=app.Id.StartsWith("shortcut:",StringComparison.Ordinal)?null:DockApps.Prefix+app.Id;
+        string exe=StartCatalog.Exe(app.Key)?app.Key:null;
+        string canonical=app.Key.StartsWith(DockApps.Prefix,StringComparison.OrdinalIgnoreCase)?app.Key:null;
+        return StartCatalog.Artwork(uri,canonical,exe,app.Shortcut)??FileIcon(app.Shortcut)??FileIcon(exe);
+    }
+    static void LoadOriginals(List<StartProgram> rows){
         var originals=Index();
         foreach(var app in rows){
             ImageSource known;
@@ -228,17 +247,10 @@ internal static class StartPrograms {
             try{
                 // Ask for original artwork on this STA, never in Icon() on
                 // the dispatcher. The system large-icon size may be only 32px.
-                string uri=app.Id.StartsWith("shortcut:",StringComparison.Ordinal)?null:DockApps.Prefix+app.Id;
-                string exe=StartCatalog.Exe(app.Key)?app.Key:null;
-                string canonical=app.Key.StartsWith(DockApps.Prefix,StringComparison.OrdinalIgnoreCase)?app.Key:null;
-                ImageSource image=StartCatalog.Artwork(uri,canonical,exe,app.Shortcut);
-                if(image==null)image=FileIcon(app.Shortcut)??FileIcon(exe);
+                ImageSource image=ReadOriginal(app);
                 if(image!=null&&StartCatalog.Prefer(known,image)!=known)app.Original=image;
             }catch{}
         }
-        SeparateShortcuts(rows);
-        rows.Sort(delegate(StartProgram x,StartProgram y){return StringComparer.CurrentCultureIgnoreCase.Compare(x.Name,y.Name);});
-        return rows;
     }
     internal static void SeparateShortcuts(List<StartProgram> rows){
         // Two different commands can point to the same executable. The

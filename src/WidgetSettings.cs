@@ -38,9 +38,9 @@ public partial class Settings {
         if(manual&&d.widgetGlass==null)d.widgetGlass=Looks.WidgetFinish;
         d.manualWidgetGlass=manual;
         d.ClampWidgetForMode();
-        Looks.Save();
+        SaveAppearance(true);
         WidgetGlassEditor(panel);
-        QueueAppearance();
+        QueueAppearance(false);
     }
 
     void WidgetGlassEditor(StackPanel panel){
@@ -76,7 +76,7 @@ public partial class Settings {
         toolbar.Children.Add(new Border{Child=modes,Background=B("#EDF0F5"),Padding=new Thickness(3),
             HorizontalAlignment=HorizontalAlignment.Left,CornerRadius=new CornerRadius(11)});
         panel.Children.Add(toolbar);
-        string message=!manual?"跟随时，不透明度比 Dock 高 10 个百分点，最高为 100%。":
+        string message=!manual?"默认按钮和 Dock 共用同一层玻璃，圆角和边缘高光随 Dock 调整。":
             dense?"雾面玻璃的不透明度最低为 45%，雾化程度最低为 72%。":
             "切回跟随时会保留手动参数。选择「还原跟随」可清除这些参数。";
         var hint=T(message,12,Mute);hint.Margin=new Thickness(1,9,0,11);panel.Children.Add(hint);

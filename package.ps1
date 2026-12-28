@@ -22,6 +22,7 @@ $files=@(Get-Item -LiteralPath @(
  'native\dist\webview2\Microsoft.Web.WebView2.Core.dll',
  'native\dist\webview2\Microsoft.Web.WebView2.Wpf.dll',
  'native\dist\webview2\WebView2Loader.dll',
+ 'src\webview2\LICENSE.txt','src\webview2\NOTICE.txt',
  'icons\index.json','icons\LICENSE.txt','LICENSE','README.md',
  'src\studio-web\appearance\liquid-glass-LICENSE.txt',
  'src\studio-web\appearance\liquid-glass-NOTICE.txt'
