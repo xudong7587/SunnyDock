@@ -22,19 +22,23 @@ internal static partial class NativeTools {
     internal static void OpenQuotaSettings(){PostToDock(WM_APP+25,IntPtr.Zero,true);}
     internal static bool RefreshQuota(int request){return PostToDock(WM_APP+27,new IntPtr(request),false);}
     internal static void RaiseDock(IntPtr start){PostToDock(WM_APP+24,start,false);}
-    static bool PostToDock(int message,IntPtr value,bool activate){
-        if(dockPid<=0)return false;
-        var h=IntPtr.Zero;
+    internal static void TrayChanged(){PostToDock(WM_APP+30,IntPtr.Zero,false);}
+    static IntPtr NextDockView(IntPtr h){
+        if(dockPid<=0)return IntPtr.Zero;
         while((h=FindWindowEx(IntPtr.Zero,h,"SunnyDock.Rust.View.1",null))!=IntPtr.Zero){
             int pid;
-            if(GetWindowThreadProcessId(h,out pid)==0||pid!=dockPid)continue;
-            if(activate)AllowSetForegroundWindow(pid);
-            return PostMessage(h,message,value,IntPtr.Zero);
+            if(GetWindowThreadProcessId(h,out pid)!=0&&pid==dockPid)return h;
         }
-        return false;
+        return IntPtr.Zero;
+    }
+    static bool PostToDock(int message,IntPtr value,bool activate,long detail=0){
+        var h=NextDockView(IntPtr.Zero);
+        if(h==IntPtr.Zero)return false;
+        if(activate)AllowSetForegroundWindow(dockPid);
+        return PostMessage(h,message,value,new IntPtr(detail));
     }
 
-    // The native shell sends only two signed pixel coordinates. No strings,
+    // The native shell sends only coordinates, IDs and indices. No strings,
     // pointers, disk mailbox or synchronous cross-process window calls.
     sealed partial class PanelPort : IDisposable {
         const int First=WM_APP+0x500,Quick=1,Tray=2,Quota=3;
@@ -52,6 +56,8 @@ internal static partial class NativeTools {
         DateTime scanned;
         [DllImport("user32.dll",CharSet=CharSet.Unicode)]
         static extern bool SetProp(IntPtr window,string name,IntPtr value);
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+        static extern IntPtr GetProp(IntPtr window,string name);
         [DllImport("user32.dll",CharSet=CharSet.Unicode)]
         static extern IntPtr RemoveProp(IntPtr window,string name);
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
@@ -146,7 +152,7 @@ internal static partial class NativeTools {
                 MouseInput(l);
                 return IntPtr.Zero; // DefWindowProc must still receive WM_INPUT.
             }
-            if(msg<First||msg>First+11)return IntPtr.Zero;
+            if(msg<First||msg>First+15)return IntPtr.Zero;
             handled=true;
             int op=msg-First,cx=unchecked((int)w.ToInt64()),edge=unchecked((int)l.ToInt64());
             // Keep modal Win32 callbacks out of the WPF show/close paths.
@@ -158,6 +164,9 @@ internal static partial class NativeTools {
             return IntPtr.Zero;
         }
         void Command(int op,int cx,int edge){
+            if(op==14||op==15){Close();NativeCalendar.Toggle(op==15);return;}
+            if(op==12){TrayDropResult(cx,edge);return;}
+            if(op==13){MoveTray(unchecked((uint)cx),edge);return;}
             // This notification carries a request ID and exit status, never
             // panel coordinates. Completion cannot open or dismiss a panel.
             if(op==11){NativeQuotaPanel.CompleteRefresh(cx,edge);return;}
@@ -190,6 +199,7 @@ internal static partial class NativeTools {
             if(kind==Tray){
                 displayed=Widgets.OverflowItems().ToArray();
                 waiting=displayed.Length==0&&scanned==default(DateTime);
+                owner.bindResidentTrayEntry=BindResidentTrayEntry;
                 tray=owner.OpenResidentTray(waiting,readProfile);
                 if(tray==null||!tray.IsOpen){Close();return;}
                 tray.Closed+=Closed;
@@ -236,7 +246,7 @@ internal static partial class NativeTools {
         }
         bool InTrayMenu(){return tray!=null&&anchor!=null&&anchor.TrayMenuActive;}
         bool Captured(){
-            return InTrayMenu()||(window!=null&&window.IsMouseCaptureWithin)||
+            return trayPress!=null||InTrayMenu()||(window!=null&&window.IsMouseCaptureWithin)||
                 (tray!=null&&tray.Child!=null&&tray.Child.IsMouseCaptureWithin);
         }
         bool ContainsCursor(){
@@ -258,9 +268,13 @@ internal static partial class NativeTools {
             bool pressed=GetAsyncKeyState(0x1b)<0;
             if(pressed&&!escape){Close();return;}
             escape=pressed;
+            if(trayPress!=null){WatchTrayPress(buttons);away.Reset();return;}
             if(!automatic||button||Captured()||ContainsCursor()){away.Reset();return;}
             if(!away.IsRunning)away.Start();
-            else if(away.ElapsedMilliseconds>=350)Close();
+            else if(away.ElapsedMilliseconds>=350){
+                if(kind==Tray&&DraggingFromDock())away.Reset();
+                else Close();
+            }
         }
         void KeyDown(object sender,KeyEventArgs e){
             if(e.Key==Key.Escape){e.Handled=true;Close();}
@@ -270,6 +284,10 @@ internal static partial class NativeTools {
         }
         void Clear(){
             int previous=kind;
+            if(previous==Tray){
+                if(anchor!=null)anchor.bindResidentTrayEntry=null;
+                CancelTrayPress();
+            }
             if(window!=null){window.Closed-=Closed;window.PreviewKeyDown-=KeyDown;}
             if(tray!=null)tray.Closed-=Closed;
             window=null;tray=null;displayed=null;kind=0;PanelVisible=false;
@@ -312,11 +330,11 @@ internal static partial class NativeTools {
             panel.Show();
             return panel;
         }
-        void UpdateTray(){
+        void UpdateTray(bool force=false){
             if(disposed||kind!=Tray||tray==null||!tray.IsOpen||Captured())return;
             // Don't invalidate a target under the pointer, or recapture
             // the glass for a refresh that did not change a visible icon.
-            if(displayed.Length>0&&ContainsCursor())return;
+            if(!force&&displayed.Length>0&&ContainsCursor())return;
             var next=Widgets.OverflowItems().ToArray();
             if(!waiting&&next.Length==displayed.Length&&next.Zip(displayed,(a,b)=>
                 a.PinKey==b.PinKey&&a.Name==b.Name&&a.Icon==b.Icon&&a.PopupImage==b.PopupImage).All(same=>same))return;
@@ -344,6 +362,7 @@ internal static partial class NativeTools {
                 if(names.Length>0)await Task.Run(delegate{foreach(var name in names)IconStore.Load(name);});
             }catch(Exception ex){scanned=DateTime.UtcNow;Shell.Log("Tray refresh: "+ex.GetType().Name);}
             finally{scanning=false;}
+            FinishQueuedTrayMove();
             try{UpdateTray();}catch(Exception ex){Shell.Log("Tray update: "+ex.GetType().Name);}
         }
         public void Dispose(){

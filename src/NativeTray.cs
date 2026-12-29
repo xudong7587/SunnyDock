@@ -33,27 +33,49 @@ internal static class NativeTray {
             var scan=DockTray.GetAsync(false);
             if(!scan.Wait(6000)||DockTray.HiddenRevision==0||Shell.Bar==IntPtr.Zero)return 3;
             Shell.tray=scan.Result;
+            if(ClickOnly){
+                if(!Visible().Contains(key))return 3;
+                var action=DockTray.ClickAsync(TrayPin.Resolve(key),right);
+                return action.Wait(4500)&&action.Result?0:3;
+            }
+            // Re-read after the slow Explorer scan in case a drag finished meanwhile.
+            if(File.Exists(profile)){
+                Looks.data=json.Deserialize<Looks>(File.ReadAllText(profile));
+                Looks.data.InitWidgets();
+            }
+            Publish();
+            return 0;
+        }catch{return 1;}
+        finally{DockTray.Stop();}
+    }
+    // Unmatched UI Automation names may contain private notification text.
+    // Never export them, or count them when matching native drop positions.
+    internal static IEnumerable<string> Visible(){
+        return Widgets.Visible().Where(k=>{
+            if(!TrayPin.Valid(k))return true;
+            var item=TrayPin.Resolve(k);
+            return item!=null&&item.Identity.Size!=0;
+        });
+    }
+    // The resident popup already owns a live snapshot, so publish edits
+    // immediately without starting a second process or scanning Explorer.
+    internal static void Publish(){
+        try{
+            if(Directory.Exists(Shell.Dir)&&Link(Shell.Dir))throw new IOException();
             var entries=new List<object>();
             var keep=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var folder=Path.Combine(Shell.Dir,"native-tray");
-            foreach(string id in Widgets.Visible().Where(TrayPin.Valid)){
-                if(ClickOnly&&id!=key)continue;
+            foreach(string id in Visible().Where(TrayPin.Valid)){
                 var item=TrayPin.Resolve(id);
-                // Unmatched UI Automation names can contain private notification
-                // text. Only validated owner identities supply exportable keys.
                 if(item==null||item.Identity.Size==0)continue;
-                if(ClickOnly){
-                    var action=DockTray.ClickAsync(item,right);
-                    return action.Wait(4500)&&action.Result?0:3;
-                }
                 string label=DockTray.Label(item.BaseKey.Substring(5));
-                DockTray.ReadVisibleIcon(item);
+                if(Active)DockTray.ReadVisibleIcon(item);
                 var image=Widgets.Theme(id)??item.PopupImage??(item.Icon as BitmapSource);
                 string art=image==null?"":WriteIcon(folder,image,keep);
                 entries.Add(new{key=id,label=label,art=art});
             }
-            if(ClickOnly)return 3;
-            WriteIfChanged(Path.Combine(Shell.Dir,"native-tray.json"),Encoding.UTF8.GetBytes(json.Serialize(entries)));
+            WriteIfChanged(Path.Combine(Shell.Dir,"native-tray.json"),Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(entries)));
+            if(!Active)return;
             // Retire only our generated thumbnails, only after a successful swap.
             try{
                 if(Directory.Exists(folder)&&!Link(folder))
@@ -62,9 +84,7 @@ internal static class NativeTray {
                         if(!Link(path))File.Delete(path);
                     }
             }catch(IOException){}catch(UnauthorizedAccessException){}
-            return 0;
-        }catch{return 1;}
-        finally{DockTray.Stop();}
+        }catch(Exception e){if(Active)throw;Shell.Log("Tray snapshot: "+e.GetType().Name);}
     }
 
     static bool Link(string path){return (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0;}

@@ -243,6 +243,30 @@ impl Layout {
     pub fn center(&self, i: usize) -> i32 {
         self.x + (self.tiles[i].x + self.tiles[i].size * 0.5).round() as i32
     }
+    // Use the animated positions, including during magnification and reflow.
+    // Return the insertion slot plus its local indicator position.
+    pub fn tray_slot(&self, p: POINT) -> Option<(usize, i32)> {
+        let x = (p.x - self.x) as f32;
+        let y = (p.y - self.y) as f32;
+        let [left, top, width, height] = self.board;
+        let divider = self.prefs.divider?;
+        if x < divider
+            || x > left + width
+            || y > top + height
+            || (y < top && !self.hit(p).is_some_and(|i| i >= self.split))
+        {
+            return None;
+        }
+        let right = &self.tiles[self.split..];
+        let slot = right.iter().take_while(|t| x >= t.x + t.size * 0.5).count();
+        let from = if slot == 0 {
+            divider
+        } else {
+            right[slot - 1].x + right[slot - 1].size
+        };
+        let to = right.get(slot).map_or(left + width, |t| t.x);
+        Some((slot, ((from + to) * 0.5).round() as i32))
+    }
     pub fn hit(&self, p: POINT) -> Option<usize> {
         let x = (p.x - self.x) as f32;
         let y = (p.y - self.y) as f32;
@@ -362,6 +386,23 @@ mod tests {
             h: 1080,
             dpi: 1.25,
             primary: true,
+        }
+    }
+    #[test]
+    fn tray_slots_use_live_bounds_on_negative_monitor() {
+        let mut l = Layout::new(&model(3), &screen(1920));
+        let x = l.center(l.split);
+        for _ in 0..10 {
+            l.step(Some(x), 0.016);
+        }
+        let point = |x| POINT { x, y: l.top() + 20 };
+        assert!(l.tray_slot(point(l.center(1))).is_none());
+        assert!(l.tray_slot(point(l.x + l.w)).is_none());
+        assert!(l.tray_slot(POINT { x, y: l.y - 1 }).is_none());
+        for i in l.split..l.tiles.len() {
+            let x = l.center(i);
+            assert_eq!(l.tray_slot(point(x - 2)).unwrap().0, i - l.split);
+            assert_eq!(l.tray_slot(point(x + 2)).unwrap().0, i - l.split + 1);
         }
     }
     fn row(s: &Screen, entries: &[(usize, bool, usize)]) -> Layout {

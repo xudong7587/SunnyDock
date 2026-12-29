@@ -12,6 +12,7 @@ mod render;
 mod sampling;
 mod shell;
 mod start;
+mod tray_drag;
 use apps::App;
 use layout::*;
 use serde_json::Value;
@@ -377,12 +378,9 @@ impl Panels {
             "control" => "quick",
             "cw" => "usage",
             "clock" | "date" => {
-                unsafe {
-                    keybd_event(VK_LWIN as u8, 0, 0, 0);
-                    keybd_event(b'N', 0, 0, 0);
-                    keybd_event(b'N', 0, KEYEVENTF_KEYUP, 0);
-                    keybd_event(VK_LWIN as u8, 0, KEYEVENTF_KEYUP, 0);
-                }
+                // Queue the real system clock action even during cold start.
+                self.flyouts
+                    .click(&mut self.start, v, i, if key == "date" { 15 } else { 14 });
                 return;
             }
             k if k.starts_with("tray:") => {
@@ -682,6 +680,8 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
     let mut next_tray = began + Duration::from_secs(1);
     let mut hover = Hover::new();
     let mut press: Option<(usize, usize, POINT)> = None;
+    let mut dragging: Option<tray_drag::Drag> = None;
+    let mut move_expiry: Option<Instant> = None;
     let mut panels = Panels::default();
     let mut fast = false;
     let mut preview = None;
@@ -778,6 +778,19 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
             }
             continue;
         }
+        if msg.message == WM_APP + 29 && !smoke {
+            if views.iter().any(|v| v.h == msg.hwnd) {
+                let slot = tray_drag::slot(&views, tray_drag::unpack(msg.lParam));
+                panels.flyouts.accept_drop(&panels.start, msg.wParam, slot);
+            }
+            continue;
+        }
+        if msg.message == WM_APP + 30 && !smoke {
+            if views.iter().any(|v| v.h == msg.hwnd) {
+                let _ = wake.try_send(());
+            }
+            continue;
+        }
         if msg.message == WM_APP + 24 && !smoke {
             let menu = msg.wParam as HWND;
             let mut pid = 0;
@@ -824,9 +837,47 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
         if msg.message == WM_APP + 17 {
             next_check = now;
         }
-        if msg.message == WM_APP + 22 {
-            if press.is_some_and(|(n, _, _)| views[n].h != GetCapture()) {
+        let tick = msg.message == WM_APP + 22;
+        let mut tracking_tray = false;
+        if let Some((n, i, down)) = press {
+            let v = &views[n];
+            if GetCapture() != v.h {
                 press = None;
+                dragging = None;
+            } else if (tick
+                || (v.h == msg.hwnd && matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONUP)))
+                && m.tiles[i].key.starts_with("tray:")
+            {
+                tracking_tray = true;
+                let moved = dragging.is_some() || tray_drag::beyond(v, i, down, p);
+                let cancel = GetAsyncKeyState(VK_ESCAPE as i32) < 0;
+                let release = msg.message == WM_LBUTTONUP || (tick && !tray_drag::primary_down());
+                if cancel || (moved && release) {
+                    if !cancel && tray_drag::request(&views, &mut panels, &m.tiles[i].key, p) {
+                        move_expiry = Some(now + Duration::from_secs(2));
+                    }
+                    dragging = None;
+                    press = None;
+                    ReleaseCapture();
+                    if !tick {
+                        if !ticker.arm(None) {
+                            return false;
+                        }
+                        continue;
+                    }
+                } else if moved {
+                    if let Some(drag) = &dragging {
+                        drag.track(p);
+                    } else {
+                        dragging = Some(tray_drag::Drag::new(v, i, p));
+                    }
+                }
+            }
+        }
+        if tick {
+            if move_expiry.is_some_and(|until| now >= until) {
+                tray_drag::clear(views[0].h);
+                move_expiry = None;
             }
             if smoke && now.duration_since(began).as_secs() >= 15 {
                 break;
@@ -880,6 +931,7 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                         return false;
                     }
                     panels.flyouts.close(&panels.start);
+                    dragging = None;
                     views = next;
                     RegisterShellHookWindow(views[0].h);
                     hover = Hover::new();
@@ -925,12 +977,14 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
             let changed = t != second;
             let day = t.div_euclid(86400) != second.div_euclid(86400);
             second = t;
+            let inbound = !smoke && panels.flyouts.tray_drag() != 0;
             for v in &mut views {
+                tray_drag::marker(v, p, inbound, dragging.is_some());
                 if !v.tick(p, now, changed, day, smoke) {
                     return false;
                 }
             }
-            if !smoke && press.is_none() {
+            if !smoke && press.is_none() && !inbound {
                 panels.flyouts.update(&panels.start, &views, p, now);
                 hover.update(&views, &m, p, now)
             }
@@ -943,7 +997,9 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
             let period = rate.map_or(Duration::from_millis(145), |hz| {
                 Duration::from_secs_f64(1. / hz as f64)
             });
-            let period = if press.is_none() {
+            let period = if inbound || tracking_tray {
+                period.min(Duration::from_millis(16))
+            } else if press.is_none() {
                 panels.flyouts.interval(now, period)
             } else {
                 period
@@ -980,6 +1036,8 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                 ) && !(msg.message == WM_LBUTTONDOWN
                     && hit.is_some_and(|i| {
                         matches!(v.layout.tiles[i].key.as_str(), "control" | "up" | "cw")
+                            || (v.layout.tiles[i].key.starts_with("tray:")
+                                && panels.flyouts.tray_popup().is_some())
                     }))
                 {
                     panels.flyouts.close(&panels.start);
@@ -1011,6 +1069,9 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                         if let Some(i) = hit {
                             press = Some((n, i, p));
                             SetCapture(v.h);
+                            if m.tiles[i].key.starts_with("tray:") && !ticker.arm(None) {
+                                return false;
+                            }
                         }
                     }
                     WM_LBUTTONUP => {
@@ -1021,6 +1082,9 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                                 && (p.x - down.x).abs() < 12
                                 && (p.y - down.y).abs() < 12
                             {
+                                if m.tiles[i].key.starts_with("tray:") {
+                                    panels.flyouts.close(&panels.start);
+                                }
                                 panels.press(&m, v, i, false);
                             } else if k == n && i != j && m.app(i).is_some() && m.app(j).is_some() {
                                 apps::move_app(&m.apps, i - 1, j - 1, &dir);
@@ -1053,6 +1117,7 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
         DispatchMessageW(&msg);
         if press.is_some() && GetCapture().is_null() {
             press = None;
+            dragging = None;
         }
     }
     true

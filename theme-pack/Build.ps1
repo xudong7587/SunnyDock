@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory=$true)][string]$ThemeName,
     [Parameter(Mandatory=$true)][string]$Output,
     [string]$Profile = (Join-Path $env:LOCALAPPDATA 'SunnyDock'),
-    [switch]$SkipReleaseTools
+    [switch]$SkipReleaseTools,
+    [switch]$OmitPrompts
 )
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem,System.Drawing
@@ -67,7 +68,11 @@ $id=Get-NameHash $ThemeName
 $source=Join-Path $Profile "workshop\themes\$id.json"
 $theme=[IO.File]::ReadAllText($source,$utf)|ConvertFrom-Json
 if($theme.Name -cne $ThemeName -or !$theme.Icons){throw 'Empty or mismatched theme'}
-foreach($field in @($ThemeName,$theme.Style,$theme.LayoutPrompt)){Confirm-PublicText $field}
+Confirm-PublicText $ThemeName
+if(!$OmitPrompts){
+    Confirm-PublicText $theme.Style
+    Confirm-PublicText $theme.LayoutPrompt
+}
 $counts=@{}
 $tools=Join-Path $Profile 'release-work\'
 $items=@($theme.Icons|Where-Object {
@@ -111,7 +116,12 @@ $rows=foreach($item in $items){
     # the raw Studio file, alternatives, drafts or descriptions.
     [ordered]@{Key=$key;Title=[string]$item.Title;Asset=$newName}
 }
-$manifest=[ordered]@{Name=$ThemeName;Style=[string]$theme.Style;LayoutPrompt=[string]$theme.LayoutPrompt;Icons=@($rows)}
+$manifest=[ordered]@{Name=$ThemeName}
+if(!$OmitPrompts){
+    $manifest.Style=[string]$theme.Style
+    $manifest.LayoutPrompt=[string]$theme.LayoutPrompt
+}
+$manifest.Icons=@($rows)
 $sha.Dispose()
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('SunnyDock-Pack-'+[Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($tmp)
@@ -119,13 +129,28 @@ try{
     $payload=Join-Path $tmp 'payload.zip'
     $zip=[IO.Compression.ZipFile]::Open($payload,[IO.Compression.ZipArchiveMode]::Create)
     try{
-        $json=$zip.CreateEntry('theme.json').Open()
+        # In a prompt-free export do not reveal the dates of individual
+        # generations. Entry timestamps have to be set before opening them.
+        $stamp=[DateTimeOffset]::new(1980,1,1,0,0,0,[TimeSpan]::Zero)
+        $metadata=$zip.CreateEntry('theme.json')
+        if($OmitPrompts){$metadata.LastWriteTime=$stamp}
+        $json=$metadata.Open()
         try{
             $bytes=$utf.GetBytes(($manifest|ConvertTo-Json -Depth 6 -Compress))
             $json.Write($bytes,0,$bytes.Length)
         }finally{$json.Dispose()}
         foreach($name in ($files.Keys|Sort-Object)){
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$files[$name],"icons/$name",[IO.Compression.CompressionLevel]::NoCompression)
+            if(!$OmitPrompts){
+                [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip,$files[$name],"icons/$name",[IO.Compression.CompressionLevel]::NoCompression)
+                continue
+            }
+            $entry=$zip.CreateEntry("icons/$name",[IO.Compression.CompressionLevel]::NoCompression)
+            $entry.LastWriteTime=$stamp
+            $stream=$entry.Open()
+            try{
+                $inputFile=[IO.File]::OpenRead($files[$name])
+                try{$inputFile.CopyTo($stream)}finally{$inputFile.Dispose()}
+            }finally{$stream.Dispose()}
         }
     }finally{$zip.Dispose()}
     $candidate=Join-Path $tmp 'ThemePack.exe'

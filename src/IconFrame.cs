@@ -89,8 +89,13 @@ internal sealed class IconFrame {
             Array.Clear(labels,0,count);
         }
 
-        // Ignore isolated crop debris but keep disconnected logo details.
-        int level=Math.Min(48,peak);
+        RemoveDebris(data,w,h,Math.Min(48,peak),labels,queue);
+    }
+
+    // Reused by the generator on its worker, with its own scratch buffers.
+    // labels must be cleared. Keep detached details and their AA fringe.
+    internal static void RemoveDebris(byte[] data,int w,int h,int level,int[] labels,int[] queue){
+        int count=w*h;
         var parts=new List<Part>{new Part()};
         Part main=parts[0];
         for(int start=0;start<count;start++){

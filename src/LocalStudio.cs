@@ -114,16 +114,37 @@ public static partial class LocalStudio {
         var b=new RenderTargetBitmap(256,256,96,96,PixelFormats.Pbgra32);
         b.Render(view);b.Freeze();return b;
     }
-    sealed class AppOrder {public List<string> order {get;set;}}
+    sealed class AppOrder {
+        public List<string> order {get;set;}
+        public List<string> rightOrder {get;set;}
+        public List<string> hiddenWidgets {get;set;}
+        public List<string> pinnedTray {get;set;}
+    }
+    static AppOrder loadedTray;
+    internal static void TrackTray(Looks data){
+        loadedTray=new AppOrder{rightOrder=data.rightOrder.ToList(),pinnedTray=data.pinnedTray.ToList(),
+            hiddenWidgets=(data.hiddenWidgets??new List<string>()).ToList()};
+    }
     internal static void SaveProfile(){
         string path=Path.Combine(Shell.Dir,"glass.json");
         // The native Dock owns app order. An editor can stay open across one
         // or more drags, so never write back its startup copy of that field.
         if(Shell.NativeMode&&File.Exists(path)){
             var disk=json.Deserialize<AppOrder>(File.ReadAllText(path,Utf8));
-            if(disk!=null&&disk.order!=null)Looks.data.order=disk.order;
+            var d=Looks.data;
+            if(disk!=null&&disk.order!=null)d.order=disk.order;
+            // The popup host can move tray items while Settings or Studio
+            // remains open. Apply only this editor's own visibility changes.
+            if(disk!=null&&loadedTray!=null){
+                if(disk.rightOrder!=null&&d.rightOrder.SequenceEqual(loadedTray.rightOrder))d.rightOrder=disk.rightOrder;
+                if(disk.pinnedTray!=null&&d.pinnedTray.SequenceEqual(loadedTray.pinnedTray))d.pinnedTray=disk.pinnedTray;
+                var hidden=d.hiddenWidgets??new List<string>();
+                if(disk.hiddenWidgets!=null)d.hiddenWidgets=disk.hiddenWidgets.Except(loadedTray.hiddenWidgets.Except(hidden))
+                    .Union(hidden.Except(loadedTray.hiddenWidgets)).ToList();
+            }
         }
         Write(path,Utf8.GetBytes(json.Serialize(Looks.data)));
+        if(Shell.NativeMode)TrackTray(Looks.data);
     }
     static void Commit(Dictionary<string,string> next){
         var old=Looks.data.art;

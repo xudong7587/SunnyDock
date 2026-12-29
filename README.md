@@ -1,8 +1,14 @@
-# SunnyDock 1.2.10
+# SunnyDock 1.2.11
 
 适用于 Windows 11 x64 的桌面 Dock。支持悬停放大、窗口预览、拖动排序、托盘、时钟、日历和自定义开始菜单。
 
 [官网](https://dunn.fun/sunnydock/) · **[下载已发布的 Windows x64 安装包](https://github.com/xudong7587/SunnyDock/releases/latest/download/SunnyDock-Setup-x64.exe)** · [已发布版本的 SHA-256 校验值](https://github.com/xudong7587/SunnyDock/releases/latest/download/SHA256SUMS.txt) · [图标使用说明](icons/LICENSE.txt)
+
+## 1.2.11 更新
+
+- 主题工作室会在每次生成后自动清理三枚候选图标的雾边和碎边，再等比缩放、居中。保留玻璃、阴影和抗锯齿细节，已有主题不变。
+- 把「展开」中的图标拖到分隔线右侧即可常驻，蓝线指示插入位置。拖回展开按钮或展开面板即可收起，按 Esc 取消。位置保存在 SunnyDock 中，应用退出后暂时隐藏，重新启动后按原位置显示。不会改动 Windows 的通知权限和任务栏偏好。
+- 时间和日历按钮使用 Windows 任务栏的日期和时间面板。点击日历时会尝试展开收起的月历。Windows 11 的通知和日历共享面板，是否显示大时钟取决于系统设置。
 
 ## 1.2.10 更新
 

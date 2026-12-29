@@ -13,6 +13,7 @@ internal static class TrayPinChecks {
         var previous=hidden.GetValue(null);
         var tray=Shell.tray;
         var settings=Looks.data;
+        var native=Shell.NativeMode;
         try{
             Looks.data=Looks.NewDesign();
             Shell.tray=new List<TrayItem>();
@@ -66,9 +67,38 @@ internal static class TrayPinChecks {
             TrayPin.Unpin(pin);TrayPin.Unpin(wallpaper.PinKey);
             DockChecks.Check(Widgets.Visible().SequenceEqual(original)&&Widgets.OverflowItems().Count==3&&
                 Looks.data.pinnedTray.Count==0,"unpin restores overflow and initial order");
-            Console.WriteLine("PASS local tray drag, pin positions, UID/GUID, status, promotion and overflow restoration");
+            Shell.NativeMode=true;
+            Looks.Load();
+            var editor=Looks.data;
+            Looks.Load();
+            Shell.tray.Add(new TrayItem{Key="tray:unverified"});
+            DockChecks.Check(NativeTrayPlacement.Id(pin)==3735129547u&&!NativeTrayPlacement.Pin(first,999)&&
+                !NativeTrayPlacement.Move(99,-1),"drag IDs and drop boundaries");
+            DockChecks.Check(NativeTrayPlacement.Pin(first,1)&&NativeTray.Visible().ElementAt(1)==pin&&
+                !NativeTrayPlacement.Pin(first,0),"hidden action becomes a unique native pin");
+            DockChecks.Check(NativeTrayPlacement.Move(NativeTrayPlacement.Id(pin),original.Length+1)&&
+                NativeTray.Visible().Last()==pin,"reorder through native bridge");
+            var cache=System.IO.Path.Combine(Shell.Dir,"native-tray.json");
+            DockChecks.Check(System.IO.File.ReadAllText(cache).Contains(pin)&&
+                !System.IO.File.ReadAllText(cache).Contains("unverified"),"publish live identity only");
+            // Simulate an editor loaded before a popup drag, then saving an unrelated setting.
+            Looks.data=editor;LocalStudio.TrackTray(editor);Widgets.Enable("clock",false);
+            Looks.Load();
+            DockChecks.Check(!Widgets.Enabled("clock")&&NativeTray.Visible().Last()==pin&&
+                TrayPin.Pinned(pin),"long-lived settings window preserves a new tray placement");
+            DockChecks.Check(NativeTrayPlacement.Move(NativeTrayPlacement.Id(pin),-1)&&
+                Widgets.OverflowItems().Contains(first)&&System.IO.File.ReadAllText(cache)=="[]",
+                "return to popup refreshes native cache");
+            first.Key="tray:player";
+            DockChecks.Check(NativeTrayPlacement.Move(NativeTrayPlacement.Id(first.Key),-1)&&
+                !NativeTray.Visible().Contains(first.Key)&&Widgets.OverflowItems().Contains(first),
+                "a system-promoted icon can also return to overflow");
+            DockChecks.Check(NativeTrayPlacement.Pin(first,0)&&NativeTray.Visible().First()==pin&&
+                NativeTrayPlacement.Move(NativeTrayPlacement.Id(pin),-1)&&!NativeTray.Visible().Contains(first.Key),
+                "promoted short key and persisted notification ID stay distinct");
+            Console.WriteLine("PASS local and native tray drag, positions, UID/GUID, promotion, cache and overflow restoration");
         }finally{
-            TrayPin.End();Looks.data=settings;Shell.tray=tray;hidden.SetValue(null,previous);
+            Shell.NativeMode=native;TrayPin.End();Looks.data=settings;Shell.tray=tray;hidden.SetValue(null,previous);
         }
     }
 }

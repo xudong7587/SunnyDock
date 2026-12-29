@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 [assembly:AssemblyTitle("SunnyDock Theme Installer")]
-[assembly:AssemblyVersion("1.1.22.0")]
+[assembly:AssemblyVersion("1.2.11.0")]
 [assembly:AssemblyCompany("xudong7587")]
 
 namespace SunnyDockTheme {

@@ -51,6 +51,10 @@ internal static class DockChecks {
             var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
             app.Startup+=async delegate{
                 try{
+                    if(args[1]=="TrayBridge"){
+                        await NativeTools.CheckTrayBridge();
+                        app.Shutdown(0);return;
+                    }
                     if(args[1]=="TrayMenu"){
                         await TrayMenuChecks.Run();
                         app.Shutdown(0);return;

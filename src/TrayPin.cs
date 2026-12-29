@@ -38,7 +38,7 @@ internal static class TrayPin {
         var d=Looks.data;
         var visible=Widgets.Visible().ToList();
         key=item.PinKey;
-        int old=visible.IndexOf(key);
+        int old=visible.FindIndex(k=>item.MatchesKey(k));
         if(old>=0){
             if(index<0&&Pinned(key))return true;
             visible.RemoveAt(old);
@@ -50,28 +50,32 @@ internal static class TrayPin {
         }
         // Keep absent apps' old slots. Reordering visible icons should never
         // forget the place of a tray app that has not started this session.
-        var saved=d.rightOrder.Where(k=>!String.IsNullOrEmpty(k)&&k!=key).Distinct().ToList();
+        var saved=d.rightOrder.Where(k=>!String.IsNullOrEmpty(k)&&!item.MatchesKey(k)).Distinct().ToList();
         foreach(var id in visible)if(!saved.Contains(id))saved.Add(id);
         int before=index<visible.Count?saved.IndexOf(visible[index]):saved.Count;
         saved.Insert(before,key);
         d.rightOrder=saved;
         if(!Pinned(key))d.pinnedTray.Add(key);
         if(d.hiddenWidgets!=null)d.hiddenWidgets.RemoveAll(k=>k==key);
-        Looks.Update();
+        Changed();
         return true;
     }
     internal static void Unpin(string key){
         var d=Looks.data;
-        if(!d.pinnedTray.Remove(key))return;
-        d.rightOrder.RemoveAll(k=>k==key);
+        var item=Shell.tray.Find(t=>t.MatchesKey(key));
+        if(!d.pinnedTray.Remove(item==null?key:item.PinKey)&&item==null)return;
+        d.rightOrder.RemoveAll(k=>k==key||(item!=null&&item.MatchesKey(k)));
         // A user can also promote this item in Windows while it is pinned.
         // Keep the unpinned action in overflow instead of duplicating it here.
-        var item=Shell.tray.Find(t=>t.PinKey==key);
         if(item!=null&&!Widgets.IsWallpaper(key)&&Widgets.Enabled(item.Key)){
             if(d.hiddenWidgets==null)d.hiddenWidgets=new List<string>();
             d.hiddenWidgets.Add(item.Key);
         }
+        Changed();
+    }
+    static void Changed(){
         Looks.Update();
+        if(Shell.NativeMode)NativeTray.Publish();
     }
 
     // A local drag owns a one-use token. No paths or serialized tray objects

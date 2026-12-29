@@ -42,6 +42,7 @@ internal static class GeneratorChecks {
         NoSecrets(new JavaScriptSerializer().Serialize(LocalGenerator.GetSettings()));
     }
     internal static void Run(){
+        GeneratedIconChecks.Run();
         var modelPath=Path.Combine(Shell.Dir,"generator.model");
         Check(Shell.StudioTesting&&!File.Exists(PathToKeys)&&!File.Exists(modelPath),"requires a fresh isolated profile");
         try{

@@ -312,43 +312,49 @@ public static class LocalGenerator
         }catch{throw new InvalidDataException("图像服务没有返回可用的 PNG，请检查模型和输出格式。");}
     }
 
-    static BitmapSource[] Split(byte[] png,CancellationToken cancel)
+    internal static BitmapSource[] Split(byte[] png,CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        BitmapSource source;
+        byte[] pixels;
+        int w,h;
         try {
             using(var s=new MemoryStream(png,false)){
                 // Read dimensions before allowing a full pixel decode.
                 var frame=new PngBitmapDecoder(s,BitmapCreateOptions.PreservePixelFormat,BitmapCacheOption.OnDemand).Frames[0];
-                int w=frame.PixelWidth,h=frame.PixelHeight;
+                w=frame.PixelWidth;h=frame.PixelHeight;
                 if(h<64||h>2048||Math.Abs(w-3*h)>3)throw new InvalidDataException("返回图片并非横向 3:1 三联图，已停止切割。");
-                var view=new FormatConvertedBitmap(frame,PixelFormats.Pbgra32,null,0);
-                byte[] pixels=new byte[w*h*4];view.CopyPixels(pixels,w*4,0);
-                source=BitmapSource.Create(w,h,96,96,PixelFormats.Pbgra32,null,pixels,w*4);
+                // Keep straight colour until the final coverage is known.
+                var view=new FormatConvertedBitmap(frame,PixelFormats.Bgra32,null,0);
+                pixels=new byte[w*h*4];view.CopyPixels(pixels,w*4,0);
             }
         }catch(InvalidDataException){throw;}
         catch{throw new InvalidDataException("返回的 PNG 损坏或无法解码。");}
         var icons=new BitmapSource[3];
+        var cleaner=new GeneratedIcon((w+2)/3,h);
         for(int i=0;i<3;i++){
             cancel.ThrowIfCancellationRequested();
-            int left=i*source.PixelWidth/3,right=(i+1)*source.PixelWidth/3;
-            icons[i]=Normalize(new CroppedBitmap(source,new Int32Rect(left,0,right-left,source.PixelHeight)));
+            int left=i*w/3,right=(i+1)*w/3;
+            icons[i]=Normalize(pixels,w,left,right-left,h,cleaner,cancel);
         }
         cancel.ThrowIfCancellationRequested();
         return icons;
     }
-    static BitmapSource Normalize(BitmapSource cell)
+    static BitmapSource Normalize(byte[] sheet,int stride,int offset,int w,int h,GeneratedIcon cleaner,CancellationToken cancel)
     {
-        int w=cell.PixelWidth,h=cell.PixelHeight;
-        var raw=new byte[w*h*4];cell.CopyPixels(raw,w*4,0);
+        var raw=new byte[w*h*4];
+        for(int y=0;y<h;y++)Buffer.BlockCopy(sheet,(y*stride+offset)*4,raw,y*w*4,w*4);
+        cleaner.Clean(raw,w,h,cancel);
         int left=w,top=h,right=-1,bottom=-1;
-        for(int y=0,p=3;y<h;y++)for(int x=0;x<w;x++,p+=4){
-            if(raw[p]<12)continue;
+        for(int y=0,p=0;y<h;y++)for(int x=0;x<w;x++,p+=4){
+            int alpha=raw[p+3];
+            if(alpha<255)for(int c=0;c<3;c++)raw[p+c]=(byte)((raw[p+c]*alpha+127)/255);
+            if(alpha<12)continue;
             left=Math.Min(left,x);top=Math.Min(top,y);
             right=Math.Max(right,x);bottom=Math.Max(bottom,y);
         }
         if(right<=left||bottom<=top)throw new InvalidDataException("三联图含空白图标，无法生成完整的三款候选。");
         var bounds=new Int32Rect(left,top,right-left+1,bottom-top+1);
+        var cell=BitmapSource.Create(w,h,96,96,PixelFormats.Pbgra32,null,raw,w*4);
         const int margin=(Side+14)/15;
         double scale=(Side-2*margin)/(double)Math.Max(bounds.Width,bounds.Height);
         var scaled=new TransformedBitmap(new CroppedBitmap(cell,bounds),new ScaleTransform(scale,scale));

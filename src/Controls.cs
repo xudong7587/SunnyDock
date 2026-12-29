@@ -52,7 +52,8 @@ public partial class Dock {
      bool pinned=TrayPin.Pinned(trayKey)&&Widgets.Enabled(trayKey);
      item(pinned?"\uE77A":"\uE718",pinned?"从 Dock 取消固定":"钉在 Dock",delegate{
        if(refreshTrayProfile!=null)refreshTrayProfile();
-       if(pinned)TrayPin.Unpin(trayKey);else TrayPin.Pin(trayKey);
+       if(pinned)TrayPin.Unpin(trayKey);else if(!TrayPin.Pin(trayKey))return;
+       NativeTools.TrayChanged();
      });
      line();
      item("\uE8A7","打开",delegate{SelectTray(trayKey,false);});
@@ -97,10 +98,28 @@ public partial class Dock {
        session.Dispose();
     }
  }
+ internal Action<Grid,Popup,TrayItem> bindResidentTrayEntry;
  void BindTrayEntry(Grid button,Popup popup,TrayItem entry){
-    Point origin=new Point();
-    button.ToolTip=entry.Name+"\n右键打开应用菜单 · Shift+右键管理固定"+(Shell.NativeMode?"":" · 拖到 Dock 固定");
+    button.ToolTip=entry.Name+"\n右键打开应用菜单 · Shift+右键管理固定"+
+        (bindResidentTrayEntry!=null?"\n拖到 Dock 分隔线右侧常驻，拖回展开按钮取消":Shell.NativeMode?"":" · 拖到 Dock 固定");
     System.Windows.Automation.AutomationProperties.SetName(button,entry.Name);
+    if(bindResidentTrayEntry!=null)bindResidentTrayEntry(button,popup,entry);
+    else BindLocalTrayPress(button,popup,entry);
+    button.MouseRightButtonUp+=async delegate(object sender,MouseButtonEventArgs e){
+       e.Handled=true;
+       if(e.LeftButton==MouseButtonState.Pressed)return;
+       var p=e.GetPosition(button);
+       if(p.X<0||p.Y<0||p.X>=button.ActualWidth||p.Y>=button.ActualHeight)
+           p=new Point(button.ActualWidth/2,button.ActualHeight/2);
+       await RightClickTray(popup,entry,Keyboard.Modifiers,button.PointToScreen(p));
+    };
+ }
+ internal void OpenTrayEntry(Popup popup,TrayItem entry){
+    if(!popup.IsOpen||popup!=overflow||TrayMenuActive)return;
+    popup.IsOpen=false;SelectTray(entry.PinKey,false);
+ }
+ void BindLocalTrayPress(Grid button,Popup popup,TrayItem entry){
+    Point origin=new Point();
     button.MouseLeftButtonDown+=delegate(object sender,MouseButtonEventArgs e){
        origin=e.GetPosition(button);e.Handled=button.CaptureMouse();
     };
@@ -125,14 +144,7 @@ public partial class Dock {
        if(!button.IsMouseCaptured)return;
        var point=e.GetPosition(button);button.ReleaseMouseCapture();e.Handled=true;
        if(!popup.IsOpen||point.X<0||point.Y<0||point.X>=button.ActualWidth||point.Y>=button.ActualHeight)return;
-       popup.IsOpen=false;SelectTray(entry.PinKey,false);
-    };
-    button.MouseRightButtonUp+=async delegate(object sender,MouseButtonEventArgs e){
-       e.Handled=true;
-       var p=e.GetPosition(button);
-       if(p.X<0||p.Y<0||p.X>=button.ActualWidth||p.Y>=button.ActualHeight)
-           p=new Point(button.ActualWidth/2,button.ActualHeight/2);
-       await RightClickTray(popup,entry,Keyboard.Modifiers,button.PointToScreen(p));
+       OpenTrayEntry(popup,entry);
     };
  }
  static bool InPopupBounds(FrameworkElement item,Point screenPoint){
@@ -195,8 +207,8 @@ public partial class Dock {
     double z=Math.Min(1.35,Math.Max(.88,k));
     var host=new Border{Child=surface,Padding=new Thickness(15),LayoutTransform=new ScaleTransform(z,z)};
     host.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
-    // Do not capture the mouse. A repeated click must reach the chevron, and
-    // crossing the shadow between the two HWNDs must not close the popup.
+    // Only an individual pressed tray entry captures the mouse. Otherwise
+    // repeated clicks must reach the chevron across the popup shadow.
     if(!NativeTools.ResidentStart){
        var timer=new System.Windows.Threading.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(80)};
        int away=0;

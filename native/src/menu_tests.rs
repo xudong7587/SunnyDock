@@ -16,7 +16,7 @@ fn wait_until(timeout: u64, mut done: impl FnMut() -> bool) {
 fn hover_pin_switch_and_leave() {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        assert!(register());
+        assert!(register() || GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
         let model = Model::new(
             &env::temp_dir().join("SunnyDock.LayoutTest.Empty"),
             serde_json::json!({"rightOrder":["cw","up","control","clock","date"]}),
@@ -113,5 +113,69 @@ fn hover_pin_switch_and_leave() {
         }
         assert!(host.signal("StopStart"));
         wait_until(3500, || !running(&mut host.child));
+    }
+}
+
+#[test]
+#[ignore = "run tests/Run.ps1 first to build the isolated WPF test host"]
+fn tray_drop_between_native_and_wpf() {
+    unsafe {
+        assert!(register() || GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
+        let model = Model::new(
+            &env::temp_dir().join("SunnyDock.LayoutTest.Empty"),
+            serde_json::json!({"rightOrder":["up","control","cw","clock","date"]}),
+            vec![],
+        );
+        let s = Screen {
+            device: "test".into(),
+            l: -1920,
+            t: -1080,
+            w: 1920,
+            h: 1080,
+            dpi: 1.25,
+            primary: true,
+        };
+        let mut v = View::new(s, &model).unwrap();
+        v.hidden = false;
+        let up = POINT {
+            x: v.layout.center(1) - 3,
+            y: v.layout.top() + 20,
+        };
+        let mut panels = Panels::default();
+        panels.start.child = Some(
+            Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/bin/DockChecks.exe"))
+                .args(["/studioTest", "TrayBridge"])
+                .env(
+                    "SUNNYDOCK_TEST_VIEW",
+                    format!("{},{},{}", std::process::id(), up.x, up.y),
+                )
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap(),
+        );
+        let views = [v];
+        let mut msg: MSG = zeroed();
+        let h = views[0].h;
+        wait_until(4000, || {
+            PeekMessageW(&mut msg, h, WM_APP + 29, WM_APP + 29, PM_REMOVE) != 0
+        });
+        let slot = tray_drag::slot(&views, tray_drag::unpack(msg.lParam));
+        assert_eq!(slot, 0);
+        panels.flyouts.accept_drop(&panels.start, msg.wParam, slot);
+        wait_until(2500, || {
+            PeekMessageW(&mut msg, h, WM_APP + 30, WM_APP + 30, PM_REMOVE) != 0
+        });
+        assert!(tray_drag::request(&views, &mut panels, "tray:player:7", up));
+        wait_until(2500, || {
+            PeekMessageW(&mut msg, h, WM_APP + 30, WM_APP + 30, PM_REMOVE) != 0
+        });
+        assert!(panels
+            .start
+            .child
+            .as_mut()
+            .unwrap()
+            .wait()
+            .unwrap()
+            .success());
     }
 }

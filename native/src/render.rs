@@ -34,6 +34,7 @@ struct Sprite {
 }
 
 pub struct Renderer {
+    pub tray_marker: Option<i32>,
     frame: Pixmap,
     board: Option<Plate>,
     edges: Option<Edges>,
@@ -138,6 +139,7 @@ fn centered(dst: &mut Pixmap, src: &Pixmap, span: f32) {
 impl Renderer {
     pub fn new() -> Self {
         Self {
+            tray_marker: None,
             frame: Pixmap::new(1, 1).unwrap(),
             board: None,
             edges: None,
@@ -145,6 +147,14 @@ impl Renderer {
             cutout: None,
             cache: HashMap::new(),
         }
+    }
+
+    pub fn tray_sprite(&self, key: &str, side: u32) -> Option<Vec<u8>> {
+        let mut pixels = resample(&self.cache.get(key)?.master, side, side).take();
+        for c in &mut pixels {
+            *c = ((*c as u16 * 205) / 255) as u8;
+        }
+        Some(pixels)
     }
 
     pub fn set_edges(&mut self, new: Option<Edges>) -> bool {
@@ -336,6 +346,19 @@ impl Renderer {
                     ink,
                     if tile.active { 255 } else { 185 },
                 );
+            }
+        }
+        if let Some(x) = self.tray_marker {
+            let k = (board[3] / 60.).clamp(1., 3.);
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(252, 184, 54, 245);
+            if let Some(r) = tiny_skia::Rect::from_xywh(
+                x as f32 - k,
+                board[1] + board[3] * 0.18,
+                2. * k,
+                board[3] * 0.64,
+            ) {
+                self.frame.fill_rect(r, &paint, Transform::identity(), None);
             }
         }
         self.frame.data()

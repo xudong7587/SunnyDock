@@ -188,7 +188,7 @@ public partial class Dock:Window {
              tile.slot.MouseLeave+=delegate{quick.Leave();};
           }
        }else if(key=="date"||key=="clock"){
-          tile=Add(face,pitch,Widgets.Name(key),delegate{Shell.Keys(78);},true);
+          tile=Add(face,pitch,Widgets.Name(key),delegate{NativeCalendar.Toggle(key=="date");},true);
           if(face is MacClock)clocks.Add(tile);
        }else if(key=="cw"){
           tile=Add(face,pitch,"Codex 用量 · 点击管理账号",delegate{Configure(2,new DockApp{Key="cw"});},true);

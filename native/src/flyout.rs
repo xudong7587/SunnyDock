@@ -105,6 +105,32 @@ impl Flyouts {
         let (x, y) = anchor.map_or((0, 0), |a| (a.x, a.y));
         self.port != 0 && PostMessageW(self.port as HWND, MESSAGE + op, x as usize, y as isize) != 0
     }
+    pub unsafe fn tray_drag(&self) -> usize {
+        if self.port == 0 {
+            return 0;
+        }
+        GetPropW(self.port as HWND, windows_sys::w!("SunnyDock.Panel.Drag")) as usize
+    }
+    pub unsafe fn tray_popup(&self) -> Option<RECT> {
+        let port = self.port as HWND;
+        if port.is_null() || GetPropW(port, windows_sys::w!("SunnyDock.Panel.Kind")) as usize != 2 {
+            return None;
+        }
+        let window = GetPropW(port, windows_sys::w!("SunnyDock.Panel.Hwnd")) as HWND;
+        let mut rect = zeroed();
+        (IsWindowVisible(window) != 0 && GetWindowRect(window, &mut rect) != 0).then_some(rect)
+    }
+    pub unsafe fn accept_drop(&mut self, host: &menu::Menu, token: usize, slot: isize) {
+        if (1..=i32::MAX as usize).contains(&token)
+            && self.connect(host)
+            && self.tray_drag() == token
+        {
+            PostMessageW(self.port as HWND, MESSAGE + 12, token, slot);
+        }
+    }
+    pub unsafe fn move_tray(&mut self, host: &menu::Menu, id: u32, slot: isize) -> bool {
+        self.connect(host) && PostMessageW(self.port as HWND, MESSAGE + 13, id as usize, slot) != 0
+    }
     // A result must never create, activate or reopen a panel.
     pub unsafe fn quota_result(&self, host: &menu::Menu, id: usize, code: isize) {
         let port = self.port as HWND;
