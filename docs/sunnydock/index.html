@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-material="glass" data-color="catppuccin" data-corner="default">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SunnyDock 1.2.11 · Windows 11 玻璃 Dock 与开始菜单</title>
+<meta name="description" content="为 Windows 11 换上玻璃 Dock 和可分组的开始菜单。把常用托盘图标拖到 Dock 右侧。内置「马克吐温」，可单独下载「拟物」和「柔光玻璃」图标主题。">
+<meta property="og:type" content="website">
+<meta property="og:title" content="SunnyDock 1.2.11 · Windows 11 玻璃 Dock 与开始菜单">
+<meta property="og:description" content="为 Windows 11 换上玻璃 Dock 和可分组的开始菜单。把常用托盘图标拖到 Dock 右侧。内置「马克吐温」，可单独下载「拟物」和「柔光玻璃」图标主题。">
+<meta property="og:url" content="https://dunn.fun/sunnydock/">
+<meta property="og:image" content="https://dunn.fun/sunnydock/hero.jpg">
+<link rel="canonical" href="https://dunn.fun/sunnydock/">
+<link rel="icon" href="../studio-261117-r2/avatar.webp" type="image/webp">
+<link rel="stylesheet" href="../assets/studio-themes.css">
+<link rel="stylesheet" href="../assets/atelier-2.3.css">
+<script defer src="../assets/atelier-2.3.js"></script>
+<style>
+  .sd-meta { display:flex; flex-wrap:wrap; align-items:center; column-gap:1.15em; row-gap:.35em; font-size:14px; margin-top:15px; }
+  .sd-meta span,.sd-theme .sd-size { color:var(--sub); }
+  .sd-meta a,.sd-theme .sd-size a,.sd-history a { font-weight:540; }
+  .sd-meta a:hover,.sd-theme .sd-size a:hover,.sd-history a:hover { text-decoration:underline; text-underline-offset:.25em; }
+  .sd-theme { margin-top:clamp(36px,5vw,72px); padding:clamp(20px,3.5vw,52px); display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.12fr); gap:clamp(26px,5vw,66px); align-items:center; scroll-margin-top:12px; }
+  .sd-theme h3 { margin:7px 0 13px; font-size:clamp(27px,2.6vw,39px); line-height:1.25; letter-spacing:-.045em; }
+  .sd-theme .project-name { font-size:14px; }
+  .sd-theme .sd-guide { color:var(--sub); line-height:1.82; font-size:clamp(14px,1.14vw,16px); }
+  .sd-theme .sd-guide+.sd-guide { margin-top:10px; }
+  .sd-theme .action-row { margin-top:22px; }
+  .sd-theme .sd-size { font-size:13px; margin-top:10px; }
+  .sd-sample { padding:clamp(24px,4.4vw,66px) clamp(14px,2.55vw,40px); border-radius:var(--art-radius);
+    background:radial-gradient(ellipse 70% 95% at 10% 5%,#effeff,transparent),radial-gradient(ellipse 93% 115% at 100% 108%,#dbcafa,transparent),linear-gradient(126deg,#b5defd,#a8c2f6 56%,#c1e2ff);
+    box-shadow:inset 0 1px 0 #ffffff8c, inset 0 0 0 1px #516dba1a; }
+  .sd-sample img { width:100%; filter:drop-shadow(0 8px 9px #16286530); }
+  .sd-history { margin-top:32px; border-top:1px solid var(--fine); padding-top:22px; }
+  .sd-history summary { cursor:pointer; font-weight:620; }
+  .sd-history .story-notes { margin:24px 0 18px; }
+  .sd-history>a { font-size:14px; }
+  .sd-notes { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr)); gap:1.5rem 2.5rem; }
+  @media(max-width:800px) {
+    .sd-theme { grid-template-columns:minmax(0,1fr); gap:22px; }
+    .sd-sample { grid-row:1; padding:clamp(20px,7vw,54px) clamp(10px,4vw,32px); }
+  }
+  .sd-download { gap:10px; }
+  .sd-download .site-button { gap:8px; }
+  .sd-notice { margin-top:14px; color:var(--sub); font-size:13px; line-height:1.7; }
+  .sd-theme .sd-size { display:flex; flex-wrap:wrap; gap:5px 15px; }
+  .sd-size span { white-space:nowrap; }
+  .sd-size a { text-decoration:underline; text-decoration-color:var(--fine); text-underline-offset:3px; }
+  #try-dock { padding-block:clamp(36px,4.4vw,66px); border-bottom:1px solid var(--fine); scroll-margin-top:18px; }
+  .sd-demo-head { display:flex; align-items:baseline; flex-wrap:wrap; gap:12px 24px; margin-bottom:clamp(20px,2vw,30px); }
+  .sd-demo-head h2 { font-size:clamp(25px,2.7vw,41px); line-height:1.22; font-weight:760; letter-spacing:-.05em; }
+  .sd-demo-head p { color:var(--sub); font-size:clamp(14px,1.15vw,16px); line-height:1.72; }
+  .sd-import { margin-top:clamp(32px,5vw,66px); padding-top:28px; border-top:1px solid var(--fine); scroll-margin-top:28px; }
+  .sd-import h3 { font-size:clamp(20px,1.9vw,25px); letter-spacing:-.025em; }
+  .sd-import p { color:var(--sub); font-size:clamp(14px,1.15vw,16px); line-height:1.8; margin-top:10px; max-width:62em; }
+  .sd-import strong { color:var(--ink); font-weight:620; }
+  .sd-theme+.sd-theme,.sd-import+.sd-theme { margin-top:clamp(24px,3.5vw,44px); }
+  .sd-sample.sd-real { background:radial-gradient(ellipse 75% 105% at 0 0,#fff7e8,transparent),radial-gradient(ellipse 85% 105% at 100% 112%,#dab4ab,transparent),linear-gradient(120deg,#f6dfc4,#efd1aa 50%,#f4e2c9); }
+  .sd-sample.sd-real img { filter:drop-shadow(0 7px 8px #6441272b); }
+  @media(max-width:420px) {
+    .sd-download { gap:8px; }
+    .sd-download .site-button { padding-inline:10px; gap:5px; }
+  }
+</style>
+</head>
+<body class="product-page"><a class="skip" href="#main">跳到正文</a>
+<header class="site-header"><div class="site-nav wrap">
+  <a class="studio-brand" href="../" aria-label="Sunny 工作室首页"><img src="../studio-261117-r2/avatar.webp" width="36" height="36" alt=""><span>Sunny 工作室</span></a>
+  <nav class="nav-links" aria-label="主导航"><a href="../#projects">全部作品</a><a class="nav-wide" href="#features">功能</a><a class="nav-wide" href="#start">开始使用</a></nav>
+  <div class="studio-tools"><a href="../#projects" class="back-projects" aria-label="返回全部作品">‹ 全部作品</a><div data-studio-picker></div></div>
+</div></header>
+<main id="main">
+<section class="wrap product-hero" aria-labelledby="product-title">
+  <div class="product-copy">
+    <p class="project-name">SunnyDock · Windows 11 x64 · v1.2.11</p>
+    <h1 id="product-title">常用的，都在手边。</h1>
+    <p class="lead">按 Win 找到常用应用，右键选择「钉在 Dock」。悬停查看窗口预览，点一下就能回到工作现场。</p>
+    <div class="action-row sd-download">
+          <a class="site-button btn-primary" href="https://github.com/xudong7587/SunnyDock/releases/download/v1.2.11/SunnyDock-Setup-x64.exe" aria-label="从 GitHub 下载 SunnyDock 主程序">GitHub 下载 <span aria-hidden="true">↓</span></a>
+          <a class="site-button btn-secondary" href="./SunnyDock-Setup-x64.exe?v=1.2.11" download aria-label="从官网下载 SunnyDock 主程序">官网备用 <span aria-hidden="true">↓</span></a>
+        </div>
+    <p class="sd-notice">个人开发者的服务器带宽有限，建议优先用 GitHub，连接不畅时再选官网。</p>
+    <div class="sd-meta"><span>63.7 MiB</span><a href="#updates">本次更新 ↓</a><a href="#skeuomorphic">拟物主题 ↓</a><a href="#soft-glass">柔光玻璃 ↓</a></div>
+  </div>
+  <figure class="product-hero-frame"><img src="./hero.jpg" width="1440" height="811" alt="SunnyDock 玻璃底板与悬停图标示意" fetchpriority="high"></figure>
+  <nav class="chapter-links" aria-label="功能索引"><a href="#try-dock">试试 Dock ↓</a><a href="#menu">开始菜单 ↓</a><a href="#icons">图标主题 ↓</a></nav>
+</section>
+<div class="wrap" id="features">
+  <section id="try-dock" aria-label="体验 Dock 悬停放大">
+    <div class="sd-demo-head">
+      <h2>试试 Dock 的悬停放大。</h2>
+      <p>把鼠标移过图标，或用手指滑动。按 Tab 聚焦后，左右键切换，Esc 复位。</p>
+    </div>
+    <div id="sunnydock-demo"></div>
+    <noscript>请启用 JavaScript 体验悬停放大。</noscript>
+  </section>
+  <script src="./dock-demo.js?v=1.2.11" defer></script>
+  <section class="product-chapter" id="dock" aria-labelledby="title-dock">
+    <div class="chapter-heading">
+      <h2 id="title-dock">看一眼预览，切换到需要的窗口。</h2>
+      <p class="chapter-intro">在应用图标上悬停，最多可同时预览五扇窗口。点击缩略图切换到对应窗口，最小化和还原沿用 Windows 系统动画。</p>
+    </div>
+    <div class="story-spread">
+      <figure class="story-visual panel" data-sunny-card><img src="./dock.jpg" width="1200" height="740" alt="SunnyDock 多窗口预览示意" loading="lazy"><figcaption>SunnyDock 多窗口预览示意</figcaption></figure>
+      <div class="story-notes">
+        <article><h3>关闭后自动补位</h3><p>关掉未固定应用的最后一扇窗口，图标会缩小下沉，旁边的图标同步靠拢。</p></article>
+        <article><h3>一块屏幕，或每块屏幕</h3><p>默认只在主屏显示，也能让每块屏幕都有 Dock。最大化窗口会给 Dock 留出位置，独占全屏时它会自动隐藏。</p></article>
+        <article><h3>调整玻璃质感</h3><p>拖动玻璃滑块，立即预览底色和边缘反光。用量、展开和快速设置三个按钮可以独立调整，也可以选择「跟随 Dock」。</p></article>
+      </div>
+    </div>
+  </section>
+  <section class="product-chapter" id="menu" aria-labelledby="title-menu">
+    <div class="chapter-heading">
+      <h2 id="title-menu">按字母找应用，按习惯分组。</h2>
+      <p class="chapter-intro">点开始按钮或单按 Win 键打开菜单，再按一次收起。列表和图标视图都能点分区字母，跳到想找的那一组。</p>
+    </div>
+    <div class="story-spread is-reversed">
+      <figure class="story-visual panel" data-sunny-card><img src="./settings.png" width="652" height="600" alt="开始菜单的深色、浅色和玻璃设置" loading="lazy"><figcaption>开始菜单的深色、浅色和玻璃设置</figcaption></figure>
+      <div class="story-notes">
+        <article><h3>右边留给常用应用</h3><p>把应用拖进右侧分组，按住 Ctrl 滚动鼠标滚轮调整图标大小。应用名称可以隐藏，行距、列距和分组间距都能在「快速访问」里调整。</p></article>
+        <article><h3>单独调一块玻璃</h3><p>开始菜单可选深色、浅色或玻璃。拖动滑块就能预览效果。玻璃在打开时取景一次，点击菜单外部收起后就会释放这张画面。</p></article>
+      </div>
+    </div>
+  </section>
+  <section class="product-chapter" id="icons" aria-labelledby="title-icons">
+    <div class="chapter-heading">
+      <h2 id="title-icons">三套主题，三种质感。</h2>
+      <p class="chapter-intro">全新安装自带「马克吐温」的 249 张图标，还可以单独下载<a href="#skeuomorphic">「拟物」</a>和<a href="#soft-glass">「柔光玻璃」</a>。图标会自动匹配本机应用，没匹配上的应用保留原图标。</p>
+    </div>
+    <div class="story-spread">
+      <figure class="story-visual panel" data-sunny-card><img src="./icons.jpg" width="1200" height="740" alt="SunnyDock 配套图标选集" loading="lazy"><figcaption>SunnyDock 配套图标选集</figcaption></figure>
+      <div class="story-notes">
+        <article><h3>给一整套主题补图</h3><p>在主题工作室筛出「未设计图标」，按名称排序、批量勾选。补图沿用这套主题的提示词，每项有三张候选图，也可以直接从本主题图库里选。</p></article>
+        <article><h3>托盘和应用共用一张图</h3><p>生成新主题时，选好应用图标，能识别的托盘项就会自动沿用。没匹配上的项目和带状态的图标留给你选，批量生成时不会重复绘制。</p></article>
+      </div>
+    </div>
+    <div class="sd-import" id="themes">
+      <h3>导入一次，主题就留在库里。</h3>
+      <p>先安装 SunnyDock，再运行下载的主题 EXE。工具会自动找到本机的 SunnyDock，把图标和主题清单导入主题库。选「加入主题库」保留当前外观，选「安装并应用」立即切换。</p>
+      <p><strong>导入完成并关闭窗口后，就可以删除下载的 EXE。</strong>已导入的主题仍可使用。导入工具本身不会安装常驻程序，也不添加开机启动项。</p>
+    </div>
+    <section class="sd-theme panel" id="skeuomorphic" data-sunny-card aria-labelledby="title-skeuomorphic">
+      <div>
+        <p class="project-name">独立图标主题 · 181 张图标</p>
+        <h3 id="title-skeuomorphic">拟物</h3>
+        <p class="sd-guide">文件夹有了厚度，笔记本装上了线圈，浏览器变成一只地球仪。189 条匹配规则覆盖常用应用和托盘图标。</p>
+        <div class="action-row sd-download">
+          <a class="site-button btn-primary" href="https://github.com/xudong7587/SunnyDock/releases/download/v1.2.11/SunnyDock-Skeuomorphic-x64.exe" aria-label="从 GitHub 下载拟物主题">GitHub 下载 <span aria-hidden="true">↓</span></a>
+          <a class="site-button btn-secondary" href="./SunnyDock-Skeuomorphic-x64.exe?v=1.2.11" download aria-label="从官网下载拟物主题">官网备用 <span aria-hidden="true">↓</span></a>
+        </div>
+        <p class="sd-size"><span>EXE · 7.9 MiB · 未签名</span><span><a href="./SHA256SUMS.txt?v=1.2.11">核对 SHA-256</a> · <a href="#themes">导入说明</a></span></p>
+      </div>
+      <figure class="sd-sample sd-real"><img src="./skeuomorphic.webp?v=1.2.11" width="1020" height="408" loading="lazy" decoding="async" alt="拟物主题的开始菜单、文件资源管理器、Edge、微信、OneNote、画图、Visual Studio Code、Acrobat、飞书和计算器图标"></figure>
+    </section>
+    <section class="sd-theme panel" id="soft-glass" data-sunny-card aria-labelledby="title-soft-glass">
+      <div>
+        <p class="project-name">独立图标主题 · 196 张图标</p>
+        <h3 id="title-soft-glass">柔光玻璃</h3>
+        <p class="sd-guide">柔和的高光，半透明的圆角底板。已经导入过的用户无需重复下载，可在「设置 → 图标 → 本机主题」中选择「柔光玻璃」，点「应用整套」。</p>
+        <div class="action-row sd-download">
+          <a class="site-button btn-primary" href="https://github.com/xudong7587/SunnyDock/releases/download/v1.2.11/SunnyDock-Soft-Glass-x64.exe" aria-label="从 GitHub 下载柔光玻璃主题">GitHub 下载 <span aria-hidden="true">↓</span></a>
+          <a class="site-button btn-secondary" href="./SunnyDock-Soft-Glass-x64.exe?v=1.2.11" download aria-label="从官网下载柔光玻璃主题">官网备用 <span aria-hidden="true">↓</span></a>
+        </div>
+        <p class="sd-size"><span>EXE · 43.0 MiB · 未签名</span><span><a href="./SHA256SUMS.txt?v=1.2.11">核对 SHA-256</a> · <a href="#themes">导入说明</a></span></p>
+      </div>
+      <figure class="sd-sample"><img src="./soft-glass.png?v=1.1.22" width="1020" height="408" loading="lazy" decoding="async" alt="柔光玻璃主题中的开始菜单、文件资源管理器、Edge、微信、OneNote、画图、Visual Studio Code、天气、飞书和计算器图标"></figure>
+    </section>
+  </section>
+  <section class="product-chapter" id="updates" aria-labelledby="title-updates">
+    <div class="chapter-heading">
+      <h2 id="title-updates">v1.2.11 本次更新</h2>
+      <p class="chapter-intro"><time datetime="2026-12-29">2026 年 12 月 29 日</time> · <a href="https://github.com/xudong7587/SunnyDock/releases/tag/v1.2.11">完整更新记录 ↗</a></p>
+    </div>
+    <div class="story-notes sd-notes">
+      <article><h3>把托盘图标拖到右侧常驻</h3><p>从「展开」里拖出图标，在 Dock 分隔线右侧的蓝线处松手。左右拖动可调序，拖回展开按钮或面板即可收起，按 Esc 取消。位置保存在 SunnyDock 中，Windows 的任务栏和通知设置保持不变。</p></article>
+      <article><h3>自动清理新图标的雾边</h3><p>主题工作室会为每次生成的三个候选图标清理雾边和碎边，再按主体大小等比缩放、居中。已有主题保持原样。</p></article>
+      <article><h3>用系统面板看时间和日历</h3><p>点击时间或日历，直接打开 Windows 的系统面板。点击日历时，如果月历已折叠，SunnyDock 会尝试将它展开。</p></article>
+      <article><h3>新增「拟物」图标主题</h3><p><a href="#skeuomorphic">「拟物」</a>包含 181 张图标，可单独导入主题库。想保留现在的外观，导入时选「加入主题库」即可。</p></article>
+    </div>
+    <details class="sd-history">
+      <summary>回顾 v1.2.10 的更新</summary>
+    <div class="story-notes sd-notes">
+      <article><h3>悬停预览，单击保持打开</h3><p>在展开、快速设置或 Codex 用量按钮上停留一秒即可预览。移出按钮和浮窗后自动收起。单击保持打开，再点按钮、点击外部或按 Esc 都能关闭。</p></article>
+      <article><h3>直接操作托盘图标</h3><p>在展开面板里右键点击图标，就能使用应用原有的菜单。按住 Shift 再右键可以管理固定图标。部分应用会自行决定菜单位置。</p></article>
+      <article><h3>快速设置先显示上次状态</h3><p>快速设置和展开面板采用相同的浅色背景。再次打开快速设置时，先显示缓存的音量、亮度和网络状态，再在后台核对变化。</p></article>
+      <article><h3>在浮窗里刷新额度</h3><p>Codex 额度通常每两分钟自动检查一次。点浮窗右上角即可手动刷新。额度和金额分别显示更新时间，刷新失败时保留上次成功的时间。</p></article>
+      <article><h3>看看用量折合多少钱</h3><p>按今天、本周、本月和累计查看本机 Token 用量和 API 等值金额。也可在齿轮设置里连接作者的另一个项目 <a href="https://github.com/xudong7587/vivo-watch-hub">CW</a>，查看多设备汇总。金额为估算值，实际收费以账单为准。</p></article>
+      <article><h3>更顺畅的窗口切换</h3><p>常驻 Dock 已改用 Rust。开始菜单复用预热窗口，按需加载图标。菜单打开时，悬停放大的图标浮在菜单上方。关闭未固定应用的最后一扇窗口时，图标向下缩小，其他图标同步归位。</p></article>
+    </div>
+      <a href="https://github.com/xudong7587/SunnyDock/releases/tag/v1.2.10">查看 v1.2.10 完整记录 ↗</a>
+    </details>
+    <details class="sd-history">
+      <summary>回顾 v1.1.26 的更新</summary>
+    <div class="story-notes sd-notes">
+      <article><h3>悬停和拖动图标</h3><p>鼠标经过 Dock 时，只更新需要缩放或移动的图标。拖动图标调整顺序时，旁边图标的让位动画会继续播放，避免反复从头开始。</p></article>
+      <article><h3>开始菜单与后台开销</h3><p>开始菜单会复用绘制玻璃的缓冲区，减少反复打开菜单时的内存分配。Dock 在后台运行时也会减少重复查询。</p></article>
+      <article><h3>4K 屏幕上的窗口收放</h3><p>收起和展开窗口时，画面复制改在后台进行，减少界面在处理高分辨率画面时的等待。</p></article>
+      <article><h3>从图标恢复窗口</h3><p>调整了过渡画面切换到应用窗口的时机，减少窗口放大后闪白、短暂露出 Windows 还原动画的情况。</p></article>
+    </div>
+      <a href="https://github.com/xudong7587/SunnyDock/releases/tag/v1.1.26">查看 v1.1.26 完整记录 ↗</a>
+    </details>
+    <details class="sd-history">
+      <summary>回顾 v1.1.22 的更新</summary>
+      <div class="story-notes sd-notes">
+        <article><h3>窗口收放</h3><p>窗口下沿先向图标移动，两侧随之收拢。还没收完时再点图标，就从当前位置展开。恢复时等真实窗口就位再交接画面，减少闪烁。</p></article>
+        <article><h3>独立主题包</h3><p><a href="#soft-glass">「柔光玻璃」</a>可以单独下载。在「我的主题」中管理这套图标，安装和使用都不需要绘图密钥。</p></article>
+      </div>
+      <a href="https://github.com/xudong7587/SunnyDock/releases/tag/v1.1.22">查看 v1.1.22 完整记录 ↗</a>
+    </details>
+    <details class="sd-history">
+      <summary>回顾 v1.1.19 的更新</summary>
+      <div class="story-notes sd-notes">
+      <article><h3>减少后台开销</h3><p>Dock 只在边缘取少量像素计算反光。画面静止时降低采样频率，悬停或弹出菜单时暂停采样。开始菜单提前准备首屏，减少打开时的等待和闪烁。</p></article>
+      <article><h3>固定应用和托盘图标</h3><p>从开始菜单拖到 Dock 左侧，松手只固定，点击才启动。展开隐藏图标，拖到右侧即可固定托盘项。两处都可以右键选「钉在 Dock」。</p></article>
+      <article><h3>按需打开小组件</h3><p>时钟、日历、控制中心和 Codex 用量等小组件都能单独开关。按钮玻璃可以独立调整。绑定账号后，用量环显示每周剩余额度，可选玻璃、浅色或深色样式。</p></article>
+      <article><h3>为不同风格保存提示词</h3><p>每套主题保存自己的风格提示词和构图要求。可以给多把 API 密钥分别命名，绘图前选择要用的那一把。时钟、日历和 Codex 用量不参与图标生成。</p></article>
+      </div>
+      <a href="https://github.com/xudong7587/SunnyDock/releases/tag/v1.1.19">查看 v1.1.19 完整记录 ↗</a>
+    </details>
+  </section>
+  <section class="product-chapter" aria-labelledby="title-setup">
+    <div class="chapter-heading">
+      <h2 id="title-setup">安装与恢复</h2>
+      <p class="chapter-intro">适用于 Windows 11 x64。主程序和独立主题安装包均未签名，请先核对对应文件的 <a href="./SHA256SUMS.txt?v=1.2.11">SHA-256 校验值</a>。升级前请保存工作并关闭设置和主题工作室。升级后会保留已有设置和图标主题。</p>
+      <p class="chapter-intro">SunnyDock 会随 Windows 登录启动，运行时隐藏 Dock 所在屏幕的系统任务栏。按 Ctrl + Alt + F12 即可退出并恢复任务栏。</p>
+      <p class="chapter-intro">导入「拟物」主题需要 Windows 的「WebP 图像扩展」。如果导入工具提示缺少扩展，请先在 Microsoft Store 安装，再重新打开主题包。</p>
+      <p class="chapter-intro">使用内置图标和本主题图库无需密钥。主题工作室需要 Microsoft Edge WebView2。在线绘图需自行配置 API 密钥，提示词和相关图片会发送给图像服务商，可能产生费用。</p>
+      <p class="chapter-intro"><a href="https://github.com/xudong7587/SunnyDock/releases/tag/v1.2.11">GitHub 发布页 ↗</a>　<a href="https://github.com/xudong7587/SunnyDock/blob/main/LICENSE">GPL-3.0 源码许可 ↗</a>　<a href="https://github.com/xudong7587/SunnyDock/blob/main/icons/LICENSE.txt">图标授权 ↗</a></p>
+    </div>
+  </section>
+</div>
+<aside id="start" class="wrap product-end panel" data-sunny-card aria-label="开始使用"><h2>开始使用 SunnyDock</h2><div class="action-row sd-download">
+          <a class="site-button btn-primary" href="https://github.com/xudong7587/SunnyDock/releases/download/v1.2.11/SunnyDock-Setup-x64.exe" aria-label="从 GitHub 下载 SunnyDock 主程序">GitHub 下载 <span aria-hidden="true">↓</span></a>
+          <a class="site-button btn-secondary" href="./SunnyDock-Setup-x64.exe?v=1.2.11" download aria-label="从官网下载 SunnyDock 主程序">官网备用 <span aria-hidden="true">↓</span></a>
+        </div></aside></main>
+<footer class="wrap site-footer">
+  <a class="foot-brand" href="../">Sunny 工作室</a>
+  <a class="foot-github" href="https://github.com/xudong7587">GitHub ↗</a>
+  <div class="foot-legal">
+    <a href="https://beian.miit.gov.cn/">京ICP备2026077677号-1</a>
+    <a class="police-filing" href="https://beian.mps.gov.cn/#/query/webSearch?code=11010502064231" target="_blank" rel="noopener noreferrer"><img src="/assets/police-record.png" width="18" height="20" alt="">京公网安备11010502064231号</a>
+    <span>© 2026 Sunny</span>
+  </div>
+</footer>
+<script defer src="../assets/studio-2.3.js" data-studio-site="main" data-studio-nav="概览:#main,功能:#features,获取:#start"></script>
+</body>
+</html>

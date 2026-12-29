@@ -4,6 +4,21 @@
 
 [官网](https://dunn.fun/sunnydock/) · **[下载已发布的 Windows x64 安装包](https://github.com/xudong7587/SunnyDock/releases/latest/download/SunnyDock-Setup-x64.exe)** · [已发布版本的 SHA-256 校验值](https://github.com/xudong7587/SunnyDock/releases/latest/download/SHA256SUMS.txt) · [图标使用说明](icons/LICENSE.txt)
 
+[![SunnyDock 悬停演示，图标跟着鼠标放大，移开后依次归位](docs/sunnydock/dock-hover.webp)](https://dunn.fun/sunnydock/#try-dock)
+
+[在官网亲手试试悬停放大 →](https://dunn.fun/sunnydock/#try-dock)　移动鼠标或用手指滑动。也可以按 Tab 聚焦，再用左右方向键移动，按 Esc 复位。
+
+## 独立主题
+
+[![拟物主题图标预览](docs/sunnydock/skeuomorphic.webp)](https://dunn.fun/sunnydock/#skeuomorphic)
+
+- [下载「拟物」](https://github.com/xudong7587/SunnyDock/releases/download/v1.2.11/SunnyDock-Skeuomorphic-x64.exe) · 7.9 MiB，181 张图标，189 条匹配规则。图片用 WebP 压缩，保留完整透明通道。如果系统缺少解码器，请按导入工具的提示安装微软的「WebP 图像扩展」。
+- [下载「柔光玻璃」](https://github.com/xudong7587/SunnyDock/releases/download/v1.2.11/SunnyDock-Soft-Glass-x64.exe) · 已经导入的用户无需重复下载。
+
+个人开发者的服务器带宽有限，建议优先使用 GitHub。连接不畅时可用[官网备用下载](https://dunn.fun/sunnydock/#icons)。
+
+主题 EXE 是一次性导入工具。它会自动找到 SunnyDock，将图标和主题清单存入本机主题库。选「加入主题库」保留当前外观，选「安装并应用」直接切换。完成后关闭窗口，即可删除下载的 EXE。已导入的主题仍可使用，工具本身不安装常驻程序，也不添加开机启动项。
+
 ## 1.2.11 更新
 
 - 主题工作室会在每次生成后自动清理三枚候选图标的雾边和碎边，再等比缩放、居中。保留玻璃、阴影和抗锯齿细节，已有主题不变。

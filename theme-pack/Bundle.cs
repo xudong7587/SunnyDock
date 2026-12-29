@@ -22,11 +22,13 @@ namespace SunnyDockTheme {
     }
     public sealed class Bundle:IDisposable {
         static readonly UTF8Encoding Utf8=new UTF8Encoding(false,true);
-        static readonly Regex Asset=new Regex(@"\Alocal-([a-f0-9]{64})\.png\z");
+        static readonly Regex Asset=new Regex(@"\Alocal-([a-f0-9]{64})\.(png|webp)\z");
         static readonly Regex Key=new Regex(@"\A(win|control|up|file:[^\\/:]+\.exe|game:steam:\d+|shell:appsfolder\\[^\r\n]+|start:entry:[a-f0-9]{64}|tray:[\w. -]+(:[a-f0-9]{1,32})?)\z",RegexOptions.IgnoreCase);
         readonly JavaScriptSerializer json=new JavaScriptSerializer{MaxJsonLength=4194304};
         readonly ZipArchive archive;
         readonly Dictionary<string,ZipArchiveEntry> files=new Dictionary<string,ZipArchiveEntry>();
+        readonly Dictionary<string,byte[]> converted=new Dictionary<string,byte[]>();
+        readonly Dictionary<string,string> installedNames=new Dictionary<string,string>();
         public readonly Theme Design;
         public int IconCount {get{return files.Count;}}
         public static string Hash(byte[] bytes){
@@ -89,13 +91,22 @@ namespace SunnyDockTheme {
             }
             throw Invalid();
         }
-        public byte[] Picture(string name){
+        byte[] Decode(string name){
+            byte[] existing;
+            if(converted.TryGetValue(name,out existing))return existing;
             var bytes=Read(files[name]);
             if(Hash(bytes)!=Asset.Match(name).Groups[1].Value)throw Invalid();
+            bool web=name.EndsWith(".webp",StringComparison.Ordinal);
+            if(web)bytes=WebPicture.ToPng(bytes);
             CheckPng(bytes);
+            // The archive key authenticates the transfer bytes. SunnyDock
+            // names library files by the bytes of the resulting PNG instead.
+            installedNames[name]=web?"local-"+Hash(bytes)+".png":name;
+            if(web)converted[name]=bytes;
             return bytes;
         }
-        public void Verify(){foreach(string name in files.Keys)Picture(name);}
+        public byte[] Picture(string name){return (byte[])Decode(name).Clone();}
+        public void Verify(){foreach(string name in files.Keys)Decode(name);}
 
         static void RejectLink(string path){
             if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)
@@ -127,7 +138,7 @@ namespace SunnyDockTheme {
                     t.Icons==null||t.Icons.Count!=Design.Icons.Count||t.Icons.Any(i=>i==null||i.Key==null))return false;
                 var existing=t.Icons.ToDictionary(i=>i.Key,StringComparer.OrdinalIgnoreCase);
                 IconDesign row;
-                return Design.Icons.All(i=>existing.TryGetValue(i.Key,out row)&&i.Title==row.Title&&i.Asset==row.Asset);
+                return Design.Icons.All(i=>existing.TryGetValue(i.Key,out row)&&i.Title==row.Title&&installedNames[i.Asset]==row.Asset);
             }catch(ArgumentException){return false;}
              catch(InvalidOperationException){return false;}
         }
@@ -159,11 +170,13 @@ namespace SunnyDockTheme {
             string profile=Folder(local,"SunnyDock");
             string series=Folder(Folder(profile,"workshop"),"themes");
             string icons=Folder(profile,"icons");
-            foreach(string name in files.Keys){
+            foreach(string source in files.Keys){
+                string name=installedNames[source];
+                var bytes=Decode(source);
                 string path=Path.Combine(icons,name);
-                if(!File.Exists(path)&&Add(path,Picture(name)))continue;
+                if(!File.Exists(path)&&Add(path,bytes))continue;
                 RejectLink(path);
-                if(new FileInfo(path).Length!=files[name].Length||Hash(File.ReadAllBytes(path))!=Asset.Match(name).Groups[1].Value)
+                if(new FileInfo(path).Length!=bytes.Length||Hash(File.ReadAllBytes(path))!=Asset.Match(name).Groups[1].Value)
                     throw new IOException("本机有同名但内容不同的图标，已保留原文件，未更改主题。");
             }
             // Publishing the JSON is the commit point. Do not publish a
@@ -172,13 +185,14 @@ namespace SunnyDockTheme {
                 string name=n==1?Design.Name:Design.Name+"（"+n+"）";
                 string path=Path.Combine(series,Id(name)+".json");
                 if(!File.Exists(path)){
-                    var copy=new Theme{Name=name,Style=Design.Style,LayoutPrompt=Design.LayoutPrompt,Icons=Design.Icons};
+                    var copy=new Theme{Name=name,Style=Design.Style,LayoutPrompt=Design.LayoutPrompt,
+                        Icons=Design.Icons.Select(i=>new IconDesign{Key=i.Key,Title=i.Title,Asset=installedNames[i.Asset]}).ToList()};
                     if(Add(path,Utf8.GetBytes(json.Serialize(copy))))return name;
                 }
                 if(SameSeries(path,name))return name;
             }
             throw new IOException("已有过多同名主题，请先在主题工作室整理。");
         }
-        public void Dispose(){archive.Dispose();}
+        public void Dispose(){converted.Clear();archive.Dispose();}
     }
 }

@@ -4,7 +4,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Output,
     [string]$Profile = (Join-Path $env:LOCALAPPDATA 'SunnyDock'),
     [switch]$SkipReleaseTools,
-    [switch]$OmitPrompts
+    [switch]$OmitPrompts,
+    [string]$WebPEncoder,
+    [ValidateRange(1,100)][int]$WebPQuality=96
 )
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem,System.Drawing
@@ -126,6 +128,23 @@ $sha.Dispose()
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('SunnyDock-Pack-'+[Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($tmp)
 try{
+    $glyph=$rows|Where-Object {$_.Key -eq 'file:sunnydock.exe'}|Select-Object -First 1
+    $glyphSource=if($glyph){$files[$glyph.Asset]}
+    if($WebPEncoder){
+        $encoder=(Get-Item -LiteralPath $WebPEncoder -ErrorAction Stop).FullName
+        if([IO.Path]::GetFileName($encoder) -ine 'cwebp.exe'){throw 'Choose the official cwebp.exe encoder.'}
+        $compressed=@{};$names=@{}
+        foreach($name in $files.Keys){
+            $path=Join-Path $tmp ($name+'.webp')
+            & $encoder -quiet -q $WebPQuality -m 5 -sharp_yuv -alpha_q 100 -metadata none $files[$name] -o $path
+            if($LASTEXITCODE -or !(Test-Path -LiteralPath $path)){throw 'WebP encoding failed.'}
+            $target='local-'+(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()+'.webp'
+            $names[$name]=$target
+            $compressed[$target]=$path
+        }
+        foreach($row in $rows){$row.Asset=$names[$row.Asset]}
+        $files=$compressed
+    }
     $payload=Join-Path $tmp 'payload.zip'
     $zip=[IO.Compression.ZipFile]::Open($payload,[IO.Compression.ZipArchiveMode]::Create)
     try{
@@ -155,19 +174,18 @@ try{
     }finally{$zip.Dispose()}
     $candidate=Join-Path $tmp 'ThemePack.exe'
     $fx="$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319"
-    $flags=@()
-    $glyph=$rows|Where-Object {$_.Key -eq 'file:sunnydock.exe'}|Select-Object -First 1
+    $flags=@("/r:$fx\WPF\PresentationCore.dll","/r:$fx\WPF\WindowsBase.dll","/r:$fx\System.Xaml.dll")
     if($glyph){
-        Write-PackageIcon $files[$glyph.Asset] "$tmp\package.ico"
+        Write-PackageIcon $glyphSource "$tmp\package.ico"
         $flags+="/win32icon:$tmp\package.ico"
     }
-    & "$fx\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll @flags "/resource:$payload,payload" "/win32manifest:$PSScriptRoot\ThemePack.manifest" "/out:$candidate" "$PSScriptRoot\Bundle.cs" "$PSScriptRoot\Installer.cs"
+    & "$fx\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll /r:System.IO.Compression.dll @flags "/resource:$payload,payload" "/win32manifest:$PSScriptRoot\ThemePack.manifest" "/out:$candidate" "$PSScriptRoot\Bundle.cs" "$PSScriptRoot\Installer.cs" "$PSScriptRoot\WebPicture.cs"
     if($LASTEXITCODE){throw 'Theme installer compilation failed'}
     $test=Start-Process -FilePath $candidate -ArgumentList '/test' -WindowStyle Hidden -Wait -PassThru
     if($test.ExitCode -ne 0){throw "Embedded package validation failed ($($test.ExitCode))"}
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Output))
     Copy-Item -LiteralPath $candidate -Destination $Output -Force
-    [pscustomobject]@{Theme=$ThemeName;Id=$id;Mappings=$seen.Count;UniquePNG=$files.Count;Skipped=($theme.Icons.Count-$items.Count);Bytes=(Get-Item -LiteralPath $Output).Length;SHA256=(Get-FileHash -LiteralPath $Output).Hash.ToLowerInvariant();Output=$Output}
+    [pscustomobject]@{Theme=$ThemeName;Id=$id;Mappings=$seen.Count;UniquePNG=if($WebPEncoder){0}else{$files.Count};UniqueWebP=if($WebPEncoder){$files.Count}else{0};Skipped=($theme.Icons.Count-$items.Count);Bytes=(Get-Item -LiteralPath $Output).Length;SHA256=(Get-FileHash -LiteralPath $Output).Hash.ToLowerInvariant();Output=$Output}
 }finally{
     if([IO.Directory]::Exists($tmp) -and [IO.Path]::GetDirectoryName($tmp).TrimEnd('\') -eq [IO.Path]::GetTempPath().TrimEnd('\') -and [IO.Path]::GetFileName($tmp) -match '^SunnyDock-Pack-[a-f0-9]{32}$'){
         [IO.Directory]::Delete($tmp,$true)
