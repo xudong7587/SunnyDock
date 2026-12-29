@@ -1,4 +1,5 @@
 /src/SunnyDock.exe
+/src/obj/
 /payload.zip
 /tests/bin/
 *.pdb

@@ -129,7 +129,7 @@ public partial class Settings:Window {
     }
     if(tab!=3){CloseStartPreview();previewTarget=null;previewLabel=null;}
     FlushAppearance();demo=null;demoInk=null;displayHint=null;
-    if(tab!=2||app!=null)editWidgetGlass=false;
+    if(tab!=2||app!=null){editWidgetGlass=false;editCwLink=false;}
     if(tab==1)target=app;
     if(tab==2&&app!=null&&Widgets.IsButton(app.Key))selectedWidget=app.Key;
     page=tab;faces.Clear();content.Children.Clear();tabs.Children.Clear();
@@ -137,7 +137,7 @@ public partial class Settings:Window {
     for(int i=0;i<sections.Length;i++){
        int n=i;var text=T(sections[n],13,n==tab?Ink:Mute,n==tab);text.HorizontalAlignment=HorizontalAlignment.Center;
        var tile=Skin.Hit(text,delegate{
-          if(n==2&&editWidgetGlass){editWidgetGlass=false;Open(2,null);}
+          if(n==2&&(editWidgetGlass||editCwLink)){editWidgetGlass=editCwLink=false;Open(2,null);}
           else if(page!=n)Open(n,target);
        },n==tab?"#FFFFFF":"#00FFFFFF",n==tab?"#FFFFFF":"#60FFFFFF",9);
        AutomationProperties.SetName(tile,sections[n]);
@@ -363,6 +363,7 @@ public partial class Settings:Window {
  }
  string selectedWidget;
  void WidgetsPage(){
+    if(editCwLink){CwSettingsPage();return;}
     if(editWidgetGlass){WidgetGlassPage();return;}
     Demo();
     var ids=Widgets.Keys().ToList();
@@ -463,6 +464,11 @@ public partial class Settings:Window {
     panel.Children.Add(line);panel.Children.Add(details);
     Action refresh=delegate{
        line.Children.Clear();
+       Right(line,CwInfo());
+       var cw=Button(CwLink.Configured?"CW 已连接":"CW 令牌链接",delegate{editCwLink=true;Open(2,null);},false,"\uE71B");
+       cw.ToolTip="设置 CW 令牌链接";
+       cw.Margin=new Thickness(8,0,0,0);
+       Right(line,cw);
        if(QuotaFace.Busy){
           if(QuotaFace.SigningIn)Right(line,Button("取消登录",QuotaFace.Pause));
        }else if(Looks.data.codexBound){
@@ -480,8 +486,10 @@ public partial class Settings:Window {
        var state=T(QuotaFace.Status,13,Ink,true);state.ToolTip=QuotaFace.Status;
        line.Children.Add(state);details.Text=QuotaFace.Summary;details.ToolTip=details.Text;
     };
-    card.Loaded+=delegate{QuotaFace.Changed+=refresh;refresh();};
-    card.Unloaded+=delegate{QuotaFace.Changed-=refresh;};
+    var pulse=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};
+    pulse.Tick+=delegate{QuotaFace.SyncQuotaCache();};
+    card.Loaded+=delegate{QuotaFace.Changed+=refresh;refresh();if(Shell.NativeMode)pulse.Start();};
+    card.Unloaded+=delegate{pulse.Stop();QuotaFace.Changed-=refresh;};
     content.Children.Add(card);
  }
 }

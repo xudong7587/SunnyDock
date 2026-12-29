@@ -28,6 +28,12 @@ internal sealed class QuickState {
  internal bool Refreshed;
  internal int DisplayValue {get{return Value==-2?Hint:Value;}}
  internal bool Writing {get{return requested>=0;}}
+ internal bool Busy {get{return active;}}
+ internal void BeginPanel(){
+    if(!active&&!Writing)confirmed=-2;
+    if(HintTicks<DateTime.UtcNow.AddDays(-7).Ticks)Hint=-2;
+    Refreshed=false;
+ }
  internal QuickState(Func<int,Task<int>> access,int spacing=0){
     this.access=access;this.spacing=spacing;
  }
@@ -71,6 +77,8 @@ public partial class QuickPanel {
  static readonly QuickState volumeState=new QuickState(v=>Task.Run(()=>Volume(v)),18);
  readonly QuickState brightnessState;
  Window panel;
+ Grid ready;
+ Action readyRead;
  internal bool IsOpen {get{return panel!=null;}}
  FrameworkElement anchor;
  readonly DispatcherTimer delay=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(360)};
@@ -98,6 +106,20 @@ public partial class QuickPanel {
  public void Hover(FrameworkElement target){anchor=target;hide.Stop();if(panel==null)delay.Start();}
  public void Leave(){delay.Stop();if(panel!=null)hide.Start();}
  public void Toggle(FrameworkElement target){delay.Stop();if(panel!=null)Dismiss();else{anchor=target;Show(true);}}
+ // Prebuild a detached tree at idle. No window, running timers, radio
+ // requests or DDC/CI probes until there is an actual open request.
+ internal void PrepareResident(){
+    if(!NativeTools.ResidentStart||panel!=null||ready!=null)return;
+    if(controls==null)LoadHints();
+    var view=BuildControls(out readyRead);
+    view.Measure(new Size(366,343));
+    ready=view;
+ }
+ internal Window OpenResident(bool clicked){
+    anchor=owner;
+    Show(clicked);
+    return panel;
+ }
  public void Dismiss(){
     delay.Stop();hide.Stop();var old=panel;panel=null;anchor=null;
     if(old!=null&&old.IsVisible)old.Close();
@@ -105,7 +127,8 @@ public partial class QuickPanel {
  void Show(bool clicked){
     if(panel!=null||anchor==null||!anchor.IsVisible)return;
     try{
-       if(Shell.NativeMode)LoadHints();
+       if(Shell.NativeMode&&controls==null)LoadHints();
+       if(NativeTools.ResidentStart&&controls!=null)foreach(var state in controls)state.BeginPanel();
        var p=anchor.PointToScreen(new Point(anchor.ActualWidth/2,0));
        var m=PresentationSource.FromVisual(owner).CompositionTarget.TransformToDevice;
        var rect=owner.screen.Bounds;
@@ -114,12 +137,9 @@ public partial class QuickPanel {
        double width=Math.Round(366*m.M11),height=Math.Round(343*m.M22);
        double left=Math.Max(rect.Left,Math.Min(Math.Round(p.X-width/2),rect.Right-width));
        double top=Math.Max(rect.Top,Math.Min(Math.Round(p.Y-3*m.M22)-height,rect.Bottom-height));
-       var stack=new StackPanel{Margin=new Thickness(18,13,18,13)};
-       // Composite the shadow on the background alone. Putting the controls
-       // inside that effect would rasterize and resample all the small type.
-       var surface=new Grid{Margin=new Thickness(15)};
-       surface.Children.Add(new GlassPlate(23,true));
-       surface.Children.Add(stack);
+       Action refresh=readyRead;
+       var surface=ready??BuildControls(out refresh);
+       ready=null;readyRead=null;
        var win=panel=new Window{Title="SunnyDock · 控制中心",Width=width/m.M11,Height=height/m.M22,
           Left=left/m.M11,Top=top/m.M22,UseLayoutRounding=true,SnapsToDevicePixels=true,
           Content=surface,Owner=owner,Topmost=true,ShowInTaskbar=false,ShowActivated=false,
@@ -129,15 +149,50 @@ public partial class QuickPanel {
        TextOptions.SetTextHintingMode(win,TextHintingMode.Fixed);
        win.SourceInitialized+=delegate{Shell.InitWindow(win,false);};
        if(Shell.NativeMode){
-          win.ShowActivated=true;
-          win.Deactivated+=delegate{Dismiss();};
+          win.ShowActivated=!NativeTools.ResidentStart||clicked;
+          if(!NativeTools.ResidentStart)win.Deactivated+=delegate{Dismiss();};
           win.KeyDown+=delegate(object sender,System.Windows.Input.KeyEventArgs e){
              if(e.Key==System.Windows.Input.Key.Escape)Dismiss();
           };
        }
-       win.MouseLeave+=delegate{Leave();};
+       if(!NativeTools.ResidentStart)win.MouseLeave+=delegate{Leave();};
        win.MouseRightButtonUp+=delegate{Dismiss();Shell.Keys(65);};
        win.Closed+=delegate{if(win==panel)panel=null;};
+       if(NativeTools.ResidentStart){
+          win.Show();
+          // Render the cached state first. An immediate toggle can cancel
+          // this refresh without starting any work on the hardware queues.
+          win.Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
+             if(panel==win&&win.IsVisible)refresh();
+          }));
+          return;
+       }
+       // Don't probe the device for a brief pass over a standalone Dock.
+       var dwell=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(550)};
+       bool started=false;
+       Action read=delegate{
+          dwell.Stop();
+          if(started||win!=panel||!win.IsVisible)return;
+          started=true;refresh();
+       };
+       dwell.Tick+=delegate{if(win.IsMouseOver||(anchor!=null&&anchor.IsMouseOver))read();};
+       win.MouseEnter+=delegate{hide.Stop();read();};
+       win.Closed+=delegate{dwell.Stop();};
+       win.Show();
+       if(clicked)read();else if(!started&&win==panel)dwell.Start();
+       if(SystemParameters.ClientAreaAnimation)win.BeginAnimation(Window.OpacityProperty,
+          new System.Windows.Media.Animation.DoubleAnimation(0,1,TimeSpan.FromMilliseconds(120)){
+             FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
+    }catch(Exception e){Shell.Log("Quick: "+e.Message);Dismiss();}
+ }
+ Grid BuildControls(out Action refresh){
+       var stack=new StackPanel{Margin=new Thickness(18,13,18,13)};
+       // Composite the shadow on the background alone. Putting the controls
+       // inside that effect would rasterize and resample all the small type.
+       var surface=new Grid{Margin=new Thickness(15)};
+       TextOptions.SetTextFormattingMode(surface,TextFormattingMode.Display);
+       surface.Children.Add(GlassPlate.LightPanel());
+       surface.Children.Add(stack);
        var header=new DockPanel{Height=32,Margin=new Thickness(3,0,2,4)};
        var more=Skin.Hit(Skin.Mark("\uE713",16,"#38383C"),delegate{OpenSettings("ms-settings:");},"#00FFFFFF","#26FFFFFF",12);
        more.ToolTip="Windows 设置";more.Height=more.Width=28;DockPanel.SetDock(more,System.Windows.Controls.Dock.Right);
@@ -153,24 +208,8 @@ public partial class QuickPanel {
        actions.Children.Add(Shortcut("\uE712","更多",delegate{Dismiss();Shell.Keys(65);}));
        stack.Children.Add(actions);
 
-       // Don't probe DDC/CI, WMI, Core Audio or radios while the pointer is
-       // passing across Dock icons. A click or entering the panel is immediate.
-       var dwell=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(550)};
-       bool started=false;
-       Action read=delegate{
-          dwell.Stop();
-          if(started||win!=panel||!win.IsVisible)return;
-          started=true;volumeState.Read();brightnessState.Read();wifi();bluetooth();
-       };
-       dwell.Tick+=delegate{if(win.IsMouseOver||(anchor!=null&&anchor.IsMouseOver))read();};
-       win.MouseEnter+=delegate{hide.Stop();read();};
-       win.Closed+=delegate{dwell.Stop();};
-       win.Show();
-       if(clicked)read();else if(!started&&win==panel)dwell.Start();
-       if(SystemParameters.ClientAreaAnimation)win.BeginAnimation(Window.OpacityProperty,
-          new System.Windows.Media.Animation.DoubleAnimation(0,1,TimeSpan.FromMilliseconds(120)){
-             FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
-    }catch(Exception e){Shell.Log("Quick: "+e.Message);Dismiss();}
+       refresh=delegate{volumeState.Read();brightnessState.Read();wifi();bluetooth();};
+       return surface;
  }
  void OpenSettings(string url){
     Dismiss();

@@ -9,16 +9,11 @@ use windows_sys::Win32::Graphics::Gdi::*;
 
 // Render a single-channel mask at high resolution. ClearType fringes do
 // not belong on a per-pixel alpha surface. No GDI handle survives a draw.
-fn mask(text: &str, bold: bool) -> Option<Pixmap> {
+fn mask(text: &str, bold: bool, name: &str) -> Option<Pixmap> {
     let chars: Vec<u16> = text.encode_utf16().take(24).collect();
     if chars.is_empty() {
         return None;
     }
-    let name = if text.is_ascii() {
-        "Segoe UI"
-    } else {
-        "Microsoft YaHei UI"
-    };
     let family: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let w = (chars.len() + 1) * 96;
     let h = 148usize;
@@ -58,7 +53,15 @@ fn mask(text: &str, bold: bool) -> Option<Pixmap> {
             SetTextColor(dc, 0xffffff);
             SetBkMode(dc, 1);
             std::ptr::write_bytes(data.cast::<u8>(), 0, w * h * 4);
-            TextOutW(dc, 8, 6, chars.as_ptr(), chars.len() as i32);
+            // GDI silently substitutes the system locale's default face if
+            // a requested family is missing. Use the dial's explicit fallback.
+            let mut selected = [0u16; 64];
+            if name != DIAL_FACE
+                || (GetTextFaceW(dc, selected.len() as i32, selected.as_mut_ptr()) > 0
+                    && selected.starts_with(&family))
+            {
+                TextOutW(dc, 8, 6, chars.as_ptr(), chars.len() as i32);
+            }
             GdiFlush();
             let bytes = std::slice::from_raw_parts(data.cast::<u8>(), w * h * 4);
             let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
@@ -105,27 +108,63 @@ pub(super) fn text(
     rgb: u32,
     bold: bool,
 ) {
-    let Some(mut img) = mask(s, bold) else {
+    let name = if s.is_ascii() {
+        "Segoe UI"
+    } else {
+        "Microsoft YaHei UI"
+    };
+    let Some(img) = mask(s, bold, name) else {
         return;
     };
+    let scale = (width / img.width() as f32).min(height / img.height() as f32);
+    draw_mask(dst, img, x, y, scale, rgb, None);
+}
+
+fn draw_mask(
+    dst: &mut Pixmap,
+    mut img: Pixmap,
+    x: f32,
+    y: f32,
+    scale: f32,
+    rgb: u32,
+    halo: Option<(u32, f32)>,
+) {
     for p in img.data_mut().chunks_exact_mut(4) {
         let a = p[3] as u32;
         for (j, c) in p[..3].iter_mut().enumerate() {
             *c = ((((rgb >> (j * 8)) & 255) * a + 127) / 255) as u8;
         }
     }
-    let scale = (width / img.width() as f32).min(height / img.height() as f32);
     let w = (img.width() as f32 * scale).round().max(1.);
     let h = (img.height() as f32 * scale).round().max(1.);
     let glyph = super::resample(&img, w as u32, h as u32);
-    scaled(
-        dst,
-        &glyph,
-        (x - w * 0.5).round(),
-        (y - h * 0.5).round(),
-        w,
-        h,
-    );
+    let left = (x - w * 0.5).round();
+    let top = (y - h * 0.5).round();
+    if let Some((tone, strength)) = halo {
+        // Match the original dial's thin contrasting outline. Expand the
+        // coverage once so overlapping neighbours never darken a corner.
+        let width = glyph.width() as i32;
+        let height = glyph.height() as i32;
+        let (stride, rows) = (dst.width() as i32, dst.height() as i32);
+        let (dx, dy) = (left as i32, top as i32);
+        for row in (-1).max(-dy)..=height.min(rows - dy - 1) {
+            for col in (-1).max(-dx)..=width.min(stride - dx - 1) {
+                let mut coverage = 0;
+                for sy in (row - 1).max(0)..=(row + 1).min(height - 1) {
+                    for sx in (col - 1).max(0)..=(col + 1).min(width - 1) {
+                        coverage = coverage.max(glyph.pixels()[(sy * width + sx) as usize].alpha());
+                    }
+                }
+                let index = ((dy + row) * stride + dx + col) as usize * 4;
+                over(
+                    &mut dst.data_mut()[index..index + 4],
+                    tone,
+                    strength * coverage as f32 / 255.,
+                );
+            }
+        }
+    }
+    scaled(dst, &glyph, left, top, w, h);
 }
 
 fn distance(switches: bool, x: f32, y: f32) -> f32 {
@@ -216,6 +255,46 @@ pub(super) fn mark(dst: &mut Pixmap, white: bool, control: bool) {
     }
 }
 
+// QuotaFace.Dial uses Bahnschrift, Bold, Condensed. GDI exposes the
+// condensed instance as its own family, with the weight set separately.
+const DIAL_FACE: &str = "Bahnschrift Condensed";
+fn dial_mask(s: &str) -> Option<Pixmap> {
+    mask(s, true, DIAL_FACE).or_else(|| mask(s, true, "Segoe UI"))
+}
+
+// Fit the *ink bounds*, not the font's ascent/descent. The label stays
+// centered even when the percentage is at three or nine o'clock.
+fn countdown_scale(
+    width: f32,
+    height: f32,
+    dash: bool,
+    badge: Option<(f32, f32, f32)>,
+    small: bool,
+) -> f32 {
+    let limit = if dash { 46. } else { 94. };
+    let mut scale = (limit / width).min(38. / height);
+    let Some((cx, cy, bw)) = badge else {
+        return scale;
+    };
+    let corner = 15.;
+    let clearance = corner + if small { 6.8 } else { 5.2 };
+    let (mut lo, mut hi) = (0., scale);
+    for _ in 0..10 {
+        let dx = ((cx - 100.).abs() - (bw / 2. - corner) - width * scale / 2.).max(0.);
+        let dy = ((cy - 100.).abs() - (19. - corner) - height * scale / 2.).max(0.);
+        if dx * dx + dy * dy >= clearance * clearance {
+            lo = scale;
+            if lo == hi {
+                break;
+            }
+        } else {
+            hi = scale;
+        }
+        scale = (hi + lo) / 2.;
+    }
+    lo
+}
+
 pub(super) fn quota(dst: &mut Pixmap, p: &Prefs) {
     let white = match p.quota_style {
         1 => false,
@@ -285,38 +364,39 @@ pub(super) fn quota(dst: &mut Pixmap, p: &Prefs) {
             }
         }
     }
-    if p.quota.is_some() {
-        text(
-            dst,
-            &format!("{}%", pct),
-            cx,
-            cy,
-            bw - 7.,
-            23.,
-            0xffffff,
-            true,
-        );
+    if let Some(label) = p.quota.and_then(|_| dial_mask(&format!("{}%", pct))) {
+        let scale = ((bw - 9.) / label.width() as f32).min(23.4 / label.height() as f32);
+        draw_mask(dst, label, cx, cy, scale, 0xffffff, None);
     }
-    let max = if p.quota.is_some() && (cy - 100.).abs() < 32. {
-        (2. * (cx - 100.).abs() - bw - 6.).clamp(42., 92.)
-    } else {
-        92.
-    };
     let reset = if p.reset.is_empty() {
         "—"
     } else {
         p.reset.as_str()
     };
-    text(
-        dst,
-        reset,
-        100.,
-        100.,
-        max,
-        33.,
-        if white { 0xffffff } else { 0x061322 },
-        true,
-    );
+    if let Some(label) = dial_mask(reset) {
+        let small = p.icon_size < 30;
+        let scale = countdown_scale(
+            label.width() as f32,
+            label.height() as f32,
+            reset == "—",
+            p.quota.map(|_| (cx, cy, bw)),
+            small,
+        );
+        let halo = (!small).then_some(if white {
+            (0x08162d, 116. / 255.)
+        } else {
+            (0xffffff, 122. / 255.)
+        });
+        draw_mask(
+            dst,
+            label,
+            100.,
+            100.,
+            scale,
+            if white { 0xffffff } else { 0 },
+            halo,
+        );
+    }
 }
 
 fn polar(a: f32, r: f32) -> (f32, f32) {
@@ -637,4 +717,40 @@ pub(super) fn calendar(dst: &mut Pixmap, style: i32, now: &DateTime<Utc>) {
         }
     }
     clip(dst, 50.);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_restores_condensed_countdown_with_a_readable_fallback() {
+        let sample = "163h";
+        let glyph = dial_mask(sample).unwrap();
+        let regular = mask(sample, true, "Segoe UI").unwrap();
+        if mask(sample, true, DIAL_FACE).is_some() {
+            eprintln!(
+                "{} dial glyphs {}x{}",
+                DIAL_FACE,
+                glyph.width(),
+                glyph.height()
+            );
+            let aspect = glyph.width() as f32 / glyph.height() as f32;
+            // The original WPF glyph bounds are 140.67 x 72.46 at 100 em.
+            assert!((aspect - 1.94).abs() < 0.10, "aspect={aspect}");
+            assert!(aspect < regular.width() as f32 / regular.height() as f32);
+        } else {
+            assert_eq!(glyph.data(), regular.data());
+        }
+        assert_eq!(countdown_scale(74., 38., false, None, false), 1.);
+        assert_eq!(
+            countdown_scale(74., 38., false, Some((100., 37., 76.)), false),
+            1.
+        );
+        for cx in [37., 163.] {
+            let k = countdown_scale(74., 38., false, Some((cx, 100., 50.)), false);
+            assert!((0.87..0.89).contains(&k));
+            assert!(k > countdown_scale(74., 38., false, Some((cx, 100., 50.)), true));
+        }
+    }
 }

@@ -11,9 +11,9 @@ using Map=System.Collections.Generic.Dictionary<string,object>;
 // the widget's credentials. No CLI diagnostics or browser URLs go to the UI.
 internal static class CodexClient {
     internal sealed class Failure:Exception {
-        internal Failure(string message):base(message){}
+        internal readonly bool LoginRequired;
+        internal Failure(string message,bool loginRequired=false):base(message){LoginRequired=loginRequired;}
     }
-    static readonly SemaphoreSlim gate=new SemaphoreSlim(1,1);
     static string Executable(){
         string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if(!String.IsNullOrEmpty(local)){
@@ -57,31 +57,46 @@ internal static class CodexClient {
     }
     internal static Map Query(string action,CancellationToken token,Action waiting){
         if(Shell.StudioTesting)throw new Failure("测试模式下不连接 Codex");
-        if(action!="read"&&action!="login"&&action!="logout")throw new Failure("不支持的账户操作");
+        if(action!="read"&&action!="limits"&&action!="login"&&action!="logout")throw new Failure("不支持的账户操作");
         try{
-            if(!gate.Wait(0,token))throw new Failure("正在处理其他账户操作");
-            try{
-                var info=Server();
-                token.ThrowIfCancellationRequested();
-                using(var p=Process.Start(info)){
-                    if(p==null)throw new Failure("无法启动 Codex");
-                    try{
-                        p.ErrorDataReceived+=delegate{};
-                        p.BeginErrorReadLine();
-                        return new Connection(p,token).Run(action,waiting);
-                    }finally{
-                        try{p.StandardInput.Close();}catch{}
-                        try{if(!p.WaitForExit(750)){p.Kill();p.WaitForExit(500);}}catch{}
-                    }
-                }
-            }finally{gate.Release();}
+            using(var identity=System.Security.Principal.WindowsIdentity.GetCurrent())
+            using(var exclusive=new Mutex(false,@"Local\SunnyDock.CodexWidget."+identity.User.Value)){
+                // The settings process and native poller use the same isolated
+                // Codex profile. Do not start overlapping app servers.
+                try{if(!exclusive.WaitOne(action=="limits"?0:4500))throw new Failure("正在处理其他账户操作");}
+                catch(AbandonedMutexException){}
+                try{return Invoke(action,token,waiting);}
+                finally{exclusive.ReleaseMutex();}
+            }
         }catch(Failure){throw;}
         catch(OperationCanceledException){throw new Failure("操作已取消");}
         catch{throw new Failure("无法连接 Codex，请稍后重试");}
     }
+    static Map Invoke(string action,CancellationToken token,Action waiting){
+        var info=Server();
+        token.ThrowIfCancellationRequested();
+        using(var p=Process.Start(info)){
+            if(p==null)throw new Failure("无法启动 Codex");
+            try{
+                p.ErrorDataReceived+=delegate{};
+                p.BeginErrorReadLine();
+                return new Connection(p,token).Run(action,waiting);
+            }finally{
+                try{p.StandardInput.Close();}catch{}
+                try{if(!p.WaitForExit(750)){p.Kill();p.WaitForExit(500);}}catch{}
+            }
+        }
+    }
     static object Get(Map map,string key){
         object value;
         return map!=null&&map.TryGetValue(key,out value)?value:null;
+    }
+    internal static bool RetryRead(string method,string error){
+        if(method!="account/read"&&method!="account/rateLimits/read")return false;
+        if(String.IsNullOrEmpty(error))return false;
+        foreach(var reason in new[]{"error sending request","connection reset","timed out","temporarily unavailable","502 Bad Gateway","503 Service Unavailable","504 Gateway Timeout"})
+            if(error.IndexOf(reason,StringComparison.OrdinalIgnoreCase)>=0)return true;
+        return false;
     }
     sealed class Connection {
         readonly Process process;
@@ -108,13 +123,28 @@ internal static class CodexClient {
             }
             throw new Failure(timeout>30000?"登录已超时，请重试":"Codex 响应超时");
         }
-        Map Call(string method,object args,string message){
+        Map Call(string method,object args,string message,bool retry=true){
             int id=++sequence;
             if(args==null)Write(new{id=id,method=method});
             else Write(new{id=id,method=method,@params=args});
             string expected=id.ToString(CultureInfo.InvariantCulture);
             var reply=Receive(10000,p=>Convert.ToString(Get(p,"id"),CultureInfo.InvariantCulture)==expected);
-            if(Get(reply,"error")!=null||!reply.ContainsKey("result"))throw new Failure(message);
+            if(Get(reply,"error")!=null||!reply.ContainsKey("result")){
+                var reason=Get(Get(reply,"error") as Map,"message") as string;
+                // Only retry completed, read-only requests. A timed-out
+                // ReadLineAsync may still own stdout and cannot be reused.
+                if(RetryRead(method,reason)){
+                    if(!retry)throw new Failure("网络暂时不可用，将自动重试");
+                    if(token.WaitHandle.WaitOne(850))token.ThrowIfCancellationRequested();
+                    return Call(method,args,message,false);
+                }
+                if(reason!=null&&(reason.IndexOf("401 Unauthorized",StringComparison.OrdinalIgnoreCase)>=0||
+                    reason.IndexOf("login required",StringComparison.OrdinalIgnoreCase)>=0||
+                    reason.IndexOf("not logged in",StringComparison.OrdinalIgnoreCase)>=0||
+                    reason.IndexOf("requires ChatGPT authentication",StringComparison.OrdinalIgnoreCase)>=0))
+                    throw new Failure("登录已过期，请重新绑定",true);
+                throw new Failure(message);
+            }
             var result=reply["result"] as Map;
             if(result==null&&method!="account/logout")throw new Failure(message);
             return result;
@@ -157,13 +187,29 @@ internal static class CodexClient {
                 Call("account/logout",null,"退出登录失败，请重试");
                 return new Map();
             }
+            // Reading limits already requires the bound account. A separate
+            // profile lookup must never gate or discard a successful refresh.
+            if(action=="limits"||action=="read"){
+                var limits=Call("account/rateLimits/read",null,"暂时无法读取额度，将自动重试");
+                if(action=="read"){
+                    try{
+                        var profile=Call("account/read",new{refreshToken=false},"无法读取登录状态",false);
+                        limits["account"]=Get(profile,"account");
+                    }catch(Failure){token.ThrowIfCancellationRequested();}
+                }
+                return limits;
+            }
             if(action=="login")Login(waiting);
             var status=Call("account/read",new{refreshToken=false},"无法读取登录状态");
             var account=Get(status,"account") as Map;
             Map result=new Map();
             if(account!=null){
                 try{result=Call("account/rateLimits/read",null,"暂时无法读取额度");}
-                catch{token.ThrowIfCancellationRequested();}
+                catch(Failure){
+                    token.ThrowIfCancellationRequested();
+                    // A successful login must remain bound even if the first
+                    // quota fetch fails. A regular read must report failure.
+                }
             }
             token.ThrowIfCancellationRequested();
             result["account"]=account;

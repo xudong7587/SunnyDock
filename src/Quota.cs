@@ -83,13 +83,27 @@ public partial class QuotaFace : FrameworkElement
     }
     internal static Sample Parse(Map answer){
         var account=Child(answer,"account");
-        var result=new Sample();
-        if(account==null)return result;
+        if(account==null)return new Sample();
+        var result=ParseLimits(answer);
         object raw;
         string email=account.TryGetValue("email",out raw)?raw as string:null;
         int at=email==null?-1:email.LastIndexOf('@');
         result.Account=at>0?email.Substring(0,1)+"***"+email.Substring(at):"ChatGPT";
-        var limits=Child(Child(answer,"rateLimitsByLimitId"),"codex")??Child(answer,"rateLimits");
+        return result;
+    }
+    internal static Sample ParseLimits(Map answer){
+        var result=new Sample();
+        object raw;
+        var specific=Child(Child(answer,"rateLimitsByLimitId"),"codex");
+        var fallback=Child(answer,"rateLimits");
+        if(fallback!=null&&(!fallback.TryGetValue("limitId",out raw)||raw==null||
+            String.Equals(raw as string,"codex",StringComparison.OrdinalIgnoreCase)))ReadWindows(fallback,result);
+        if(specific!=null)ReadWindows(specific,result);
+        result.At=DateTime.Now;
+        return result;
+    }
+    static void ReadWindows(Map limits,Sample result){
+        object raw;
         foreach(string key in new[]{"primary","secondary"}){
             Map window=Child(limits,key);
             if(window==null||!window.TryGetValue("usedPercent",out raw)||raw==null)continue;
@@ -102,12 +116,11 @@ public partial class QuotaFace : FrameworkElement
             if(minutes==300){result.Session=left;continue;}
             if(minutes!=10080)continue;
             result.Weekly=left;
+            result.Reset=default(DateTime);
             long unix;
             if(window.TryGetValue("resetsAt",out raw)&&long.TryParse(Convert.ToString(raw,Inv),out unix)&&unix>0&&unix<253402300799)
                 result.Reset=DateTimeOffset.FromUnixTimeSeconds(unix).LocalDateTime;
         }
-        result.At=DateTime.Now;
-        return result;
     }
     internal static void Pause(){
         timer.Stop();
@@ -128,16 +141,23 @@ public partial class QuotaFace : FrameworkElement
                     if(Changed!=null)Changed();
                 }));
             }));
-            current=Parse(result);
-            bool bound=current.Account!=null;
+            var sample=action=="read"&&Child(result,"account")==null?ParseLimits(result):Parse(result);
+            if(action=="read"&&sample.Account==null)sample.Account=current.Account;
+            bool bound=action=="read"?Looks.data.codexBound:sample.Account!=null;
             if(bound!=Looks.data.codexBound){Looks.data.codexBound=bound;Looks.Save();}
-            notice=bound||action=="logout"?null:"未登录或登录已过期，请重新绑定";
+            if(!bound||action=="login"){
+                current=sample;
+                QuotaCache.Clear();
+            }
+            if(!bound)notice=action=="logout"?null:"未登录或登录已过期，请重新绑定";
+            else if(QuotaCache.Publish(sample)){current=sample;notice=null;}
+            else notice="暂无最新额度，将自动重试";
         }catch(CodexClient.Failure ex){
             notice=request.IsCancellationRequested?null:ex.Message;
         }catch{notice="刷新失败，请稍后重试";}
         finally{
             pending=null;operation=null;request.Dispose();
-            next=DateTime.UtcNow.AddMinutes(5);
+            next=DateTime.UtcNow.AddSeconds(notice==null?120:15);
             if(repaint!=null)repaint();
             if(Changed!=null)Changed();
             Schedule();

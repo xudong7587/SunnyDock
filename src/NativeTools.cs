@@ -36,13 +36,16 @@ internal static partial class NativeTools {
         if(command=="/nativequota"&&args.Length==1){
             Looks.Load();
             if(!Looks.data.codexBound||!Widgets.Enabled("cw"))return 3;
-            using(var limit=new CancellationTokenSource(TimeSpan.FromSeconds(15))){
-                var sample=QuotaFace.Parse(CodexClient.Query("read",limit.Token,null));
-                if(sample.Weekly<0)return 3;
-                string value=sample.Weekly.ToString(System.Globalization.CultureInfo.InvariantCulture)+"|"+
-                    QuotaFace.Countdown(sample.Reset,DateTime.Now);
-                LocalStudio.Write(Path.Combine(Shell.Dir,"native-quota.txt"),Encoding.UTF8.GetBytes(value));
+            try{using(var limit=new CancellationTokenSource(TimeSpan.FromSeconds(22))){
+                var sample=QuotaFace.ParseLimits(CodexClient.Query("limits",limit.Token,null));
+                // Binding or visibility may have changed while the request ran.
+                Looks.Load();
+                if(!Looks.data.codexBound||!Widgets.Enabled("cw"))return 3;
+                if(!QuotaCache.Publish(sample)){Shell.Log("Quota: no current window");return 3;}
                 return 0;
+            }}catch(CodexClient.Failure error){
+                Shell.Log("Quota: "+error.Message);
+                return error.LoginRequired?5:3;
             }
         }
         if(command=="/applytheme"&&args.Length==2&&ThemeActivation.Valid(args[1])){
@@ -127,15 +130,21 @@ internal static partial class NativeTools {
         return app.Run();
     }
 
-    static Dock Owner(){
-        if(anchor!=null)return anchor;
+    static void PrepareAnchor(Screen display){
+        if(anchor!=null&&(anchor.screen.DeviceName!=display.DeviceName||anchor.screen.Bounds!=display.Bounds)){
+            anchor.Close();anchor=null;
+        }
         // Keep this empty, transparent HWND out of Shell.views. Never call
         // Position, Populate or Coat, which would publish a work-area claim.
-        anchor=new Dock(screen){Width=48,Height=48,Opacity=0,IsHitTestVisible=false,AllowDrop=false};
-        anchor.Show();
+        if(anchor==null)anchor=new Dock(display){Width=48,Height=48,Opacity=0,IsHitTestVisible=false,AllowDrop=false};
+    }
+    static Dock Owner(){return Owner(screen,x,top);}
+    static Dock Owner(Screen display,int center,int edge){
+        PrepareAnchor(display);
+        if(!anchor.IsVisible)anchor.Show();
         var handle=new WindowInteropHelper(anchor).Handle;
         var dpi=PresentationSource.FromVisual(anchor).CompositionTarget.TransformToDevice;
-        SetWindowPos(handle,IntPtr.Zero,x-(int)Math.Round(anchor.Width*dpi.M11/2),top,0,0,0x0015);
+        SetWindowPos(handle,IntPtr.Zero,center-(int)Math.Round(anchor.Width*dpi.M11/2),edge,0,0,0x0015);
         anchor.UpdateLayout();
         return anchor;
     }
@@ -220,7 +229,7 @@ public partial class QuickPanel {
                 string[] fields=values[n].Split(':');
                 long ticks=file.LastWriteTimeUtc.Ticks;
                 if(fields.Length>2||(fields.Length==2&&!Int64.TryParse(fields[1],out ticks)))continue;
-                if(ticks<cutoff||ticks>now)continue;
+                if(ticks<cutoff||ticks>now||ticks<=controls[n].HintTicks)continue;
                 int value;
                 if(Int32.TryParse(fields[0],out value)&&value>=0&&value<=(n<2?100:1)){
                     controls[n].Hint=value;controls[n].HintTicks=ticks;
@@ -230,7 +239,7 @@ public partial class QuickPanel {
     }
     internal bool SaveHints(bool timeout){
         if(controls==null)return true;
-        if(!timeout&&controls.Any(c=>c.Writing))return false;
+        if(!timeout&&controls.Any(c=>c.Writing||(NativeTools.ResidentStart&&c.Busy)))return false;
         try{
             if(controls.Any(c=>c.Refreshed)){
                 var inv=System.Globalization.CultureInfo.InvariantCulture;
@@ -245,6 +254,16 @@ public partial class QuickPanel {
 
 public partial class QuotaFace {
     internal static void ReadForPanel(){
+        SyncQuotaCache();
         if(!Busy&&next<=DateTime.UtcNow)Run("read");
+    }
+    internal static void SyncQuotaCache(){
+        if(Busy||!Shell.NativeMode||!Looks.data.codexBound||Shell.StudioTesting)return;
+        var sample=QuotaCache.Read();
+        if(sample==null||sample.At<=current.At)return;
+        sample.Account=current.Account;
+        current=sample;notice=null;
+        if(repaint!=null)repaint();
+        if(Changed!=null)Changed();
     }
 }

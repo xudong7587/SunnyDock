@@ -40,6 +40,7 @@ internal static partial class NativeTools {
         readonly string position;
         readonly string profile=Path.Combine(Shell.Dir,"glass.json");
         RegisteredWaitHandle stopWait,dismissWait,showWait;
+        PanelPort panels;
         Process parent;
         Application app;
         long loaded=-1;
@@ -91,6 +92,7 @@ internal static partial class NativeTools {
             ReadProfile();
             if(stop.WaitOne(0)){app.Shutdown();return;}
             if(dismiss.WaitOne(0))open=false;
+            panels=new PanelPort(ReadProfile);
             stopWait=Listen(stop,Stop);
             dismissWait=Listen(dismiss,SunnyStart.DismissNativeStart);
             showWait=Listen(show,Toggle);
@@ -139,6 +141,7 @@ internal static partial class NativeTools {
         }
         void Stop(){
             stopped=true;
+            if(panels!=null){panels.Dispose();panels=null;}
             ResidentStart=false;
             SunnyStart.DismissNativeStart();
             // Settings, Studio and native confirmation dialogs retain their
@@ -147,6 +150,7 @@ internal static partial class NativeTools {
         }
         public void Dispose(){
             stopped=true;
+            if(panels!=null){panels.Dispose();panels=null;}
             ResidentStart=false;
             StartPrograms.Stop();
             if(parent!=null){parent.Exited-=ParentExited;parent.Dispose();}
@@ -164,13 +168,13 @@ partial class SunnyStart {
     // WPF retains unmanaged image and composition resources until finalization.
     // Request one background collection after a burst, away from the input
     // path. Keep the menu, HWND, decoded icons and clean layout alive.
-    static void AfterStartHidden(){
+    internal static void AfterStartHidden(){
         if(!NativeTools.ResidentStart)return;
         if(idleRelease==null){
             idleRelease=new DispatcherTimer(DispatcherPriority.ApplicationIdle);
             idleRelease.Tick+=delegate{
                 idleRelease.Stop();
-                if(active!=null||!NativeTools.ResidentStart)return;
+                if(active!=null||!NativeTools.ResidentStart||NativeTools.PanelVisible)return;
                 MenuSnapshot.ReleaseIdlePixels();
                 long wait=nextRelease-DateTime.UtcNow.Ticks;
                 if(wait>0){
@@ -208,7 +212,7 @@ partial class SunnyStart {
     static void PrimeFirstPage(){
         var page=standby;
         var window=host;
-        if(primed||active!=null||page==null||window==null||window.IsVisible||page.Parent!=null)return;
+        if(primed||active!=null||NativeTools.PanelVisible||page==null||window==null||window.IsVisible||page.Parent!=null)return;
         primed=true;
         // Render the first page once under the compositor's cloak, with a
         // synthetic background. No activation, input, or desktop read.

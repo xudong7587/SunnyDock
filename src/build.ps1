@@ -17,11 +17,20 @@ $libraries=foreach($name in $sdk.Keys){
 if($WebView2Files){$libraries;return}
 Set-Location -LiteralPath $PSScriptRoot
 $fx="$env:windir\Microsoft.NET\Framework64\v4.0.30319"
+$interop=New-Item -ItemType Directory -Path "$PSScriptRoot\obj" -Force
+Push-Location -LiteralPath $interop.FullName
+try {
+    & "$fx\csc.exe" /nologo /platform:x64 /out:BuildAutomation.exe "$PSScriptRoot\..\tools\BuildAutomation.cs"
+    if($LASTEXITCODE){throw 'UI Automation type importer compilation failed'}
+    & .\BuildAutomation.exe
+    if($LASTEXITCODE){throw 'UI Automation type import failed'}
+} finally { Pop-Location }
 $refs=@('System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Xaml','System.Core','System','System.Xml','System.Management','System.Security') | ForEach-Object {"/r:$fx\$_.dll"}
 $refs+=@('WindowsBase','PresentationCore','PresentationFramework','UIAutomationClient','UIAutomationTypes') | ForEach-Object {"/r:$fx\WPF\$_.dll"}
 $refs+=@('System.Runtime','System.Runtime.WindowsRuntime','System.Runtime.InteropServices.WindowsRuntime') | ForEach-Object {"/r:$fx\$_.dll"}
 $refs+=@('Windows.Devices','Windows.Foundation') | ForEach-Object {"/r:$env:windir\System32\WinMetadata\$_.winmd"}
 $refs+=$libraries | Where-Object { [IO.Path]::GetFileName($_) -ne 'WebView2Loader.dll' } | ForEach-Object {"/r:$_"}
+$refs+="/link:$PSScriptRoot\obj\TrayAutomation.dll"
 $files=Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' | Select-Object -ExpandProperty FullName
 $web=Join-Path $PSScriptRoot 'studio-web'
 foreach($entry in (Get-ChildItem -LiteralPath $web -File -Recurse)){

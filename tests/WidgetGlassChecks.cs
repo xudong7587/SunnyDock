@@ -106,7 +106,15 @@ public partial class Settings {
                     Looks.data.art["up"]==selected.art["up"],"persisted Codex style "+names[style]);
             }finally{Looks.data=selected;}
         }
-        Console.WriteLine("PASS Codex light, dark and glass controls, live indicators and saved preferences");
+        DockChecks.Check(WidgetControl(content,"关于 CW")!=null,"CW explanation");
+        WidgetKey("CW 令牌链接");
+        await WaitForWidgetPaint();
+        DockChecks.Check(editCwLink&&WidgetControl(content,"验证并连接")!=null,"CW settings link");
+        if(render)DockChecks.Save((Visual)Content,652,600,"cw-settings.png");
+        WidgetKey("返回小组件");
+        await WaitForWidgetPaint();
+        DockChecks.Check(!editCwLink&&selectedWidget=="cw","return from CW settings");
+        Console.WriteLine("PASS Codex light, dark and glass controls, CW link, live indicators and saved preferences");
     }
 
     void CheckWidgetPreview(){

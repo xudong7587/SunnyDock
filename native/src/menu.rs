@@ -1,6 +1,9 @@
 //! One reusable Start process across all monitors. Prewarm after the dock
 //! is visible. A request during startup waits in memory, not on the UI thread.
 use super::*;
+#[cfg(test)]
+#[path = "menu_tests.rs"]
+mod tests;
 #[derive(Default)]
 pub struct Menu {
     child: Option<Child>,
@@ -10,6 +13,15 @@ pub struct Menu {
     written: Option<PathBuf>,
 }
 impl Menu {
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+    pub fn ensure_host(&mut self, view: &View) {
+        if !running(&mut self.child) {
+            self.attempt = None;
+        }
+        self.maintain(view);
+    }
     pub fn available(&mut self) -> bool {
         if !running(&mut self.child) {
             return false;

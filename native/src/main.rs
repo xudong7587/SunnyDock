@@ -1,11 +1,13 @@
 #![windows_subsystem = "windows"]
 mod apps;
 mod backdrop;
+mod flyout;
 mod frame;
 mod glass;
 mod layout;
 mod menu;
 mod preview;
+mod quota;
 mod render;
 mod sampling;
 mod shell;
@@ -21,7 +23,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     ptr::{null, null_mut},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -135,22 +140,31 @@ impl View {
     }
     unsafe fn update(&mut self, m: &Model) -> bool {
         let mut l = Layout::new(m, &self.s);
-        if l.w != self.surf.w || l.h != self.surf.h {
-            let Some(s) = Surface::new(l.w, l.h) else {
-                return false;
-            };
-            self.surf = s;
-        }
-        l.inherit(&self.layout, self.hover);
+        let mut animate: BOOL = 1;
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animate as *mut BOOL).cast(),
+            0,
+        );
+        self.moving = l.inherit(&self.layout, self.hover, !self.hidden && animate != 0);
         self.layout = l;
         self.dirty = true;
         true
     }
     unsafe fn draw(&mut self, smoke: bool) -> bool {
         let l = &self.layout;
+        // The transition may keep the union of old and new bounds until
+        // the final frame. Resize only when submitting the new bounds.
+        if l.w != self.surf.w || l.h != self.surf.h {
+            let Some(s) = Surface::new(l.w, l.h) else {
+                return false;
+            };
+            self.surf = s;
+        }
         let frame = self
             .r
-            .paint(l.w as _, l.h as _, l.board, &l.tiles, &l.prefs);
+            .paint_motion(l.w as _, l.h as _, l.board, &l.tiles, &l.prefs, &l.exits);
         self.dirty = false;
         if smoke && !self.hidden {
             return true;
@@ -251,6 +265,7 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         unsafe {
+            DeregisterShellHookWindow(self.h);
             DestroyWindow(self.h);
         }
     }
@@ -268,11 +283,8 @@ fn running(c: &mut Option<Child>) -> bool {
 #[derive(Default)]
 struct Panels {
     start: menu::Menu,
-    popup: Option<Child>,
-    kind: String,
-    pending: Option<Instant>,
+    flyouts: flyout::Flyouts,
     editor: Option<Child>,
-    quota: Option<Child>,
     tray: Option<Child>,
 }
 unsafe extern "system" fn activate_panel(h: HWND, l: LPARAM) -> BOOL {
@@ -293,39 +305,22 @@ unsafe extern "system" fn activate_panel(h: HWND, l: LPARAM) -> BOOL {
 impl Panels {
     fn open(&mut self, kind: &str, v: &View, i: usize) {
         if kind == "start" {
+            self.flyouts.close(&self.start);
             self.start.toggle(v);
             return;
         }
-        let editor = matches!(kind, "settings" | "studio" | "quota");
-        let c = if editor {
-            &mut self.editor
-        } else {
-            &mut self.popup
+        let op = match kind {
+            "quick" => 1,
+            "tray" => 2,
+            "usage" => 3,
+            _ => 0,
         };
-        if running(c) && !editor {
-            if let Some(child) = c {
-                unsafe {
-                    let ev = OpenEventW(
-                        EVENT_MODIFY_STATE,
-                        0,
-                        wide(&format!("Local\\SunnyDock.Native.Dismiss.{}", child.id())).as_ptr(),
-                    );
-                    if !ev.is_null() {
-                        SetEvent(ev);
-                        CloseHandle(ev);
-                        if self.kind == kind {
-                            return;
-                        }
-                    } else if self.kind == kind
-                        && self
-                            .pending
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(480))
-                    {
-                        return;
-                    }
-                }
-            }
-        } else if running(c) {
+        if op != 0 {
+            self.flyouts.click(&mut self.start, v, i, op);
+            return;
+        }
+        let c = &mut self.editor;
+        if running(c) {
             if let Some(child) = c {
                 unsafe {
                     AllowSetForegroundWindow(child.id());
@@ -348,10 +343,6 @@ impl Panels {
                 }
             }
             return;
-        }
-        if !editor {
-            self.kind = kind.into();
-            self.pending = Some(Instant::now());
         }
         let l = &v.layout;
         *c = tools()
@@ -384,7 +375,7 @@ impl Panels {
             "win" => "start",
             "up" => "tray",
             "control" => "quick",
-            "cw" => "quota",
+            "cw" => "usage",
             "clock" | "date" => {
                 unsafe {
                     keybd_event(VK_LWIN as u8, 0, 0, 0);
@@ -428,6 +419,9 @@ impl Panels {
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
+        if hit.is_some_and(|i| m.tiles[i].key == "cw") {
+            item(8, "Codex 用量设置");
+        }
         item(4, "SunnyDock 设置");
         item(5, "主题工作室");
         item(6, "快速设置");
@@ -469,7 +463,16 @@ impl Panels {
             }
             4 => self.open("settings", v, 0),
             5 => self.open("studio", v, 0),
-            6 => self.open("quick", v, hit.unwrap_or(0)),
+            6 => self.open(
+                "quick",
+                v,
+                m.tiles
+                    .iter()
+                    .position(|t| t.key == "control")
+                    .or(hit)
+                    .unwrap_or(0),
+            ),
+            8 => self.open("quota", v, 0),
             7 => PostQuitMessage(0),
             _ => (),
         }
@@ -495,10 +498,17 @@ fn initial_config(dir: &Path) -> Value {
         "quotaStyle":0,"hiddenWidgets":[],"pinnedTray":[]
     })
 }
-fn scan(profile: PathBuf) -> mpsc::Receiver<Model> {
+fn scan(
+    profile: PathBuf,
+    smoke: bool,
+    refresh: Arc<AtomicU32>,
+) -> (mpsc::Receiver<Model>, mpsc::SyncSender<()>) {
+    let ui = unsafe { GetCurrentThreadId() };
+    let (wake, events) = mpsc::sync_channel(1);
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut scanner = apps::Scanner::new();
+        let mut quota = quota::Refresh::new(Instant::now());
         let mut c = initial_config(&profile);
         let mut ink = vec![];
         loop {
@@ -507,15 +517,34 @@ fn scan(profile: PathBuf) -> mpsc::Receiver<Model> {
             }
             let apps = scanner.scan(&profile, &c);
             let mut model = Model::new(&profile, c.clone(), apps);
+            if !smoke {
+                let request = refresh.swap(0, Ordering::Relaxed);
+                if let Some((id, code)) = quota.tick(&model, Instant::now(), request) {
+                    unsafe {
+                        PostThreadMessageW(ui, WM_APP + 28, id as usize, code as isize);
+                    }
+                }
+            }
             model.contrast(&ink);
             ink.clone_from(&model.ink);
             if tx.send(model).is_err() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1300));
+            unsafe {
+                PostThreadMessageW(ui, WM_APP + 26, 0, 0);
+            }
+            match events.recv_timeout(Duration::from_millis(1300)) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Ok(()) => {
+                    // Closing a group often produces a burst of shell events.
+                    std::thread::sleep(Duration::from_millis(24));
+                    let _ = events.try_recv();
+                }
+            }
         }
     });
-    rx
+    (rx, wake)
 }
 struct Hover {
     anchor: Option<(usize, usize)>,
@@ -598,7 +627,12 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
     }
     let mut recovery = Recovery { _guard: None };
     let dir = profile();
-    let rx = scan(dir.clone());
+    // Shell changes and manual refreshes share a coalescing wake-up. Keep the
+    // refresh ticket separately so a burst of window events cannot drop it.
+    let refresh = Arc::new(AtomicU32::new(0));
+    let (rx, wake) = scan(dir.clone(), smoke, refresh.clone());
+    let mut last_ticket = (None, 0);
+    let shell_event = RegisterWindowMessageW(windows_sys::w!("SHELLHOOK"));
     let mut m = rx
         .recv_timeout(Duration::from_millis(2200))
         .unwrap_or_else(|_| Model::new(&dir, initial_config(&dir), vec![]));
@@ -623,6 +657,7 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
         if recovery._guard.is_none() {
             return false;
         }
+        RegisterShellHookWindow(views[0].h);
         start::install();
         if RegisterHotKey(
             null_mut(),
@@ -644,7 +679,6 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
     let began = Instant::now();
     let mut second = local_now().timestamp();
     let mut next_check = began;
-    let mut next_quota = began + Duration::from_secs(4);
     let mut next_tray = began + Duration::from_secs(1);
     let mut hover = Hover::new();
     let mut press: Option<(usize, usize, POINT)> = None;
@@ -708,6 +742,69 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
             }
             continue;
         }
+        if shell_event != 0 && msg.message == shell_event && !smoke {
+            if msg.wParam as u32 == HSHELL_WINDOWDESTROYED
+                && m.apps.iter().any(|a| a.windows.contains(&msg.lParam))
+            {
+                let _ = wake.try_send(());
+            }
+            continue;
+        }
+        if msg.message == WM_APP + 26 {
+            if !fast && !ticker.arm(None) {
+                return false;
+            }
+            continue;
+        }
+        if msg.message == WM_APP + 27 && !smoke {
+            let ticket = (panels.start.pid(), msg.wParam);
+            if (1..=i32::MAX as usize).contains(&msg.wParam)
+                && msg.lParam == 0
+                && ticket.0.is_some()
+                && ticket != last_ticket
+                && views.iter().any(|v| v.h == msg.hwnd)
+            {
+                last_ticket = ticket;
+                refresh.store(msg.wParam as u32, Ordering::Relaxed);
+                let _ = wake.try_send(());
+            }
+            continue;
+        }
+        if msg.message == WM_APP + 28 && !smoke && msg.hwnd.is_null() {
+            if (panels.start.pid(), msg.wParam) == last_ticket && msg.wParam != 0 {
+                panels
+                    .flyouts
+                    .quota_result(&panels.start, msg.wParam, msg.lParam);
+            }
+            continue;
+        }
+        if msg.message == WM_APP + 24 && !smoke {
+            let menu = msg.wParam as HWND;
+            let mut pid = 0;
+            if GetWindowThreadProcessId(menu, &mut pid) != 0
+                && Some(pid) == panels.start.pid()
+                && IsWindowVisible(menu) != 0
+            {
+                // Reassert the layered dock once after Start has activated,
+                // keeping keyboard focus and text input in the Start menu.
+                for v in views.iter().filter(|v| !v.hidden) {
+                    SetWindowPos(
+                        v.h,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
+            }
+            continue;
+        }
+        if msg.message == WM_APP + 25 && !smoke {
+            panels.open("quota", &views[0], 0);
+            continue;
+        }
         if msg.message == WM_APP + 21 && !smoke {
             let target = views
                 .iter()
@@ -757,9 +854,6 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                         if m.primary != new.primary {
                             next_check = now
                         }
-                        if m.config["codexBound"] != new.config["codexBound"] {
-                            next_quota = now;
-                        }
                         m = new;
                         for v in &mut views {
                             if !v.update(&m) {
@@ -785,7 +879,9 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                     if next.is_empty() {
                         return false;
                     }
+                    panels.flyouts.close(&panels.start);
                     views = next;
+                    RegisterShellHookWindow(views[0].h);
                     hover = Hover::new();
                     press = None;
                     for v in &mut views {
@@ -803,14 +899,7 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                 );
                 bars(std::process::id(), true, m.primary);
                 panels.start.maintain(&views[0]);
-                if now >= next_quota
-                    && m.config["codexBound"] == true
-                    && m.tiles.iter().any(|t| t.key == "cw")
-                    && !running(&mut panels.quota)
-                {
-                    panels.quota = tools().arg("/nativeQuota").spawn().ok();
-                    next_quota = now + Duration::from_secs(300);
-                }
+                panels.flyouts.maintain(&panels.start, now);
                 if now >= next_tray && !running(&mut panels.tray) {
                     panels.tray = tools().arg("/nativeTray").spawn().ok();
                     next_tray = now + Duration::from_secs(45);
@@ -842,13 +931,23 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                 }
             }
             if !smoke && press.is_none() {
+                panels.flyouts.update(&panels.start, &views, p, now);
                 hover.update(&views, &m, p, now)
             }
-            let rate = views.iter().filter(|v| v.moving).map(|v| v.hz).max();
+            let rate = views
+                .iter()
+                .filter(|v| v.moving && (!v.hidden || smoke))
+                .map(|v| v.hz)
+                .max();
             fast = rate.is_some();
             let period = rate.map_or(Duration::from_millis(145), |hz| {
                 Duration::from_secs_f64(1. / hz as f64)
             });
+            let period = if press.is_none() {
+                panels.flyouts.interval(now, period)
+            } else {
+                period
+            };
             if !ticker.arm(Some(period)) {
                 return false;
             }
@@ -857,6 +956,12 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
         if !smoke && (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message) {
             if let Some(shelf) = &hover.shelf {
                 if shelf.contains(p.x, p.y) {
+                    if matches!(
+                        msg.message,
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                    ) {
+                        panels.flyouts.close(&panels.start);
+                    }
                     if matches!(msg.message, WM_LBUTTONUP | WM_MBUTTONUP) {
                         shelf.click(p.x, p.y, msg.message == WM_MBUTTONUP);
                         hover = Hover::new();
@@ -867,6 +972,18 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
             if let Some(n) = views.iter().position(|v| v.h == msg.hwnd) {
                 let v = &mut views[n];
                 let hit = v.layout.hit(p);
+                // Panel buttons switch, pin or toggle on release. All other
+                // presses, including the gap between tiles, dismiss a panel.
+                if matches!(
+                    msg.message,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                ) && !(msg.message == WM_LBUTTONDOWN
+                    && hit.is_some_and(|i| {
+                        matches!(v.layout.tiles[i].key.as_str(), "control" | "up" | "cw")
+                    }))
+                {
+                    panels.flyouts.close(&panels.start);
+                }
                 if msg.message == WM_RBUTTONDOWN
                     || msg.message == WM_MBUTTONDOWN
                     || msg.message == WM_LBUTTONDOWN && hit != Some(0)

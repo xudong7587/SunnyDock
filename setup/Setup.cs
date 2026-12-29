@@ -10,8 +10,8 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 [assembly:AssemblyTitle("SunnyDock Setup")]
-[assembly:AssemblyVersion("1.2.2.0")]
-[assembly:AssemblyFileVersion("1.2.2.0")]
+[assembly:AssemblyVersion("1.2.10.0")]
+[assembly:AssemblyFileVersion("1.2.10.0")]
 [assembly:AssemblyCompany("xudong7587")]
 class Setup {
  static readonly string[] Binaries={
@@ -210,7 +210,7 @@ class Setup {
        bool update=installOnly||mode=="/update";
        if(!update&&args.Length!=0)return 2;
        if(update&&!File.Exists(exe))return 3;
-       if(!update&&MessageBox.Show("安装 SunnyDock 和配套图标，并为当前用户设置登录时启动？\n\n将使用 Windows 任务计划程序加快启动，若不可用则使用启动文件夹。\n运行时会隐藏 Dock 所在屏幕的系统任务栏，单按 Win 键开关 SunnyDock 开始菜单。按 Ctrl + Alt + F12 可退出并恢复。\n安装程序会请求旧版正常退出，请先保存工作并关闭设置和主题工作室。","SunnyDock 1.2.2",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return 0;
+       if(!update&&MessageBox.Show("安装 SunnyDock 和配套图标，并为当前用户设置登录时启动？\n\n将使用 Windows 任务计划程序加快启动，若不可用则使用启动文件夹。\n运行时会隐藏 Dock 所在屏幕的系统任务栏，单按 Win 键开关 SunnyDock 开始菜单。按 Ctrl + Alt + F12 可退出并恢复。\n安装程序会请求旧版正常退出，请先保存工作并关闭设置和主题工作室。","SunnyDock 1.2.10",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return 0;
        int result=InstallFiles(local,dir,false,!update);
        if(result!=0)return result;
        string menu=Path.Combine(Folder(Environment.SpecialFolder.Programs),"SunnyDock");

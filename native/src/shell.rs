@@ -24,6 +24,17 @@ pub unsafe fn bars(owner: u32, hide: bool, primary: bool) {
             }
             let registered = GetPropW(h, MARK) as usize as u32;
             if hide && (!primary || index == 0) {
+                // Explorer only exposes some live tray buttons while the
+                // primary taskbar is visible. Bound the click host's lease
+                // even if that process exits before releasing it.
+                if index == 0 && registered == owner {
+                    let until =
+                        GetPropW(h, windows_sys::w!("SunnyDock.Rust.TrayClick.1")) as usize as u64;
+                    let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+                    if until > now && until - now <= 3000 {
+                        continue;
+                    }
+                }
                 if IsWindowVisible(h) != 0 && SetPropW(h, MARK, owner as usize as HANDLE) != 0 {
                     ShowWindowAsync(h, SW_HIDE);
                 }

@@ -12,7 +12,7 @@ using System.Web.Script.Serialization;
 using Screen=System.Windows.Forms.Screen;
 using Forms=System.Windows.Forms;
 using System.Text;
-[assembly:System.Reflection.AssemblyVersion("1.2.2.0")]
+[assembly:System.Reflection.AssemblyVersion("1.2.10.0")]
 [assembly:System.Reflection.AssemblyTitle("SunnyDock")]
 [assembly:System.Reflection.AssemblyCompany("xudong7587")]
 

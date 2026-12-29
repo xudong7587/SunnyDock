@@ -11,8 +11,8 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Screen=System.Windows.Forms.Screen;
 
-// Built with /main:DockChecks. Never invoke production startup or Explorer
-// controls. All files go to the test-specific profile in tests/bin.
+// Built with /main:DockChecks. Never invoke production startup. Only the
+// opt-in TrayMenu fixture requests a real context menu for its own icon.
 internal static class DockChecks {
     internal static void Check(bool value,string description){
         if(!value)throw new InvalidOperationException(description);
@@ -27,7 +27,11 @@ internal static class DockChecks {
         temp.Create();
         try{
             switch(args[1]){
+                case "TrayMap":DockTray.ProbeMap();return 0;
                 case "Optics":
+                    DockTray.CheckMenuMapping();
+                    QuotaValueChecks.Run();
+                    CwLinkChecks.Run();
                     ThemeActivationChecks.Run(false);
                     Config();ScanChanges();Preferences();StartShortcut();GeneratorChecks.Run();ThemeAliasChecks.Run();WallpaperChecks.Run();
                     TrayPinChecks.Run();Dock.VerifyMinimizeFrames();
@@ -47,11 +51,18 @@ internal static class DockChecks {
             var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
             app.Startup+=async delegate{
                 try{
+                    if(args[1]=="TrayMenu"){
+                        await TrayMenuChecks.Run();
+                        app.Shutdown(0);return;
+                    }
                     if(args[1]=="LiveGlass"){
                         await Settings.CheckLiveGlass();
                         app.Shutdown(0);return;
                     }
                     Config();
+                    QuotaRefreshChecks.Run();
+                    QuotaPanelChecks.Run(args[1]=="Render");
+                    await NativeTools.CheckOutsidePress();
                     await QuickCacheChecks.Run();
                     await Layout(args[1]=="Render");
                     Console.WriteLine("PASS settings, migration, color, spacing, widget modes and icon size");

@@ -34,6 +34,8 @@ public sealed class GlassPlate : Decorator {
     }
     double radius;
     Thickness padding;
+    // Static light surface shared by Quick Settings and tray overflow.
+    internal static GlassPlate LightPanel(){return new GlassPlate(23,true);}
     public GlassPlate(double radius,bool panel){
         this.radius=radius;this.panel=panel;
         if(panel)Effect=new DropShadowEffect{Color=Color.FromRgb(16,16,17),Opacity=.24,

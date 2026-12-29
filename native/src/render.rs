@@ -59,7 +59,7 @@ fn stamp(tile: &Tile, p: &Prefs, now: &DateTime<Utc>) -> u64 {
         if matches!(tile.key.as_str(), "cw" | "up" | "control") || tile.key.starts_with("tray:") {
             (p.white, p.quota_style).hash(&mut h);
             if tile.key == "cw" {
-                (p.quota, &p.reset).hash(&mut h);
+                (p.quota, &p.reset, p.icon_size < 30).hash(&mut h);
             }
         }
     }
@@ -165,6 +165,17 @@ impl Renderer {
         tiles: &[Tile],
         prefs: &Prefs,
     ) -> &[u8] {
+        self.paint_motion(width, height, board, tiles, prefs, &[])
+    }
+    pub fn paint_motion(
+        &mut self,
+        width: u32,
+        height: u32,
+        board: [f32; 4],
+        tiles: &[Tile],
+        prefs: &Prefs,
+        exits: &[(Tile, f32)],
+    ) -> &[u8] {
         if width == 0 || height == 0 {
             return &[];
         }
@@ -190,7 +201,31 @@ impl Renderer {
                 145,
             );
         }
-        if self.cache.len() > tiles.len() + 12 {
+        // Reuse the last rendered sprite while its slot closes. Exiting
+        // tiles are no longer interactive or part of the running app list.
+        for (tile, alpha) in exits {
+            if tile.size < 0.5 || *alpha <= 0. {
+                continue;
+            }
+            let Some(item) = self.cache.get(&tile.key) else {
+                continue;
+            };
+            let k = tile.size / UNIT;
+            let margin = k * PAD as f32;
+            self.frame.draw_pixmap(
+                0,
+                0,
+                item.master.as_ref(),
+                &PixmapPaint {
+                    opacity: *alpha,
+                    quality: FilterQuality::Bilinear,
+                    ..Default::default()
+                },
+                Transform::from_row(k, 0., 0., k, tile.x - margin, tile.y - margin),
+                None,
+            );
+        }
+        if exits.is_empty() && self.cache.len() > tiles.len() + 12 {
             self.cache.retain(|k, _| tiles.iter().any(|v| v.key == *k));
         }
         // All default buttons share one base. Never ask GDI to rasterize
@@ -269,7 +304,7 @@ impl Renderer {
                 item.rest = Some(resample(&item.master, n, n));
             }
             match &item.rest {
-                Some(img) if img.width() == n => {
+                Some(img) if img.width() == n && exits.is_empty() => {
                     self.frame.draw_pixmap(
                         left.round() as i32,
                         top.round() as i32,
@@ -385,6 +420,36 @@ mod tests {
                     last = start;
                 }
             }
+        }
+    }
+    #[test]
+    fn exit_uses_the_cached_sprite_and_honors_its_alpha() {
+        let mut r = Renderer::new();
+        let p = Prefs {
+            icon_size: 40,
+            ..Default::default()
+        };
+        let board = [0., 65., 120., 60.];
+        let tile = Tile {
+            key: "up".into(),
+            x: 40.,
+            y: 10.,
+            size: 40.,
+            ..Default::default()
+        };
+        r.paint(120, 125, board, std::slice::from_ref(&tile), &p);
+        let mut prev = u64::MAX;
+        for opacity in [1., 0.5, 0.] {
+            let pixels = r.paint_motion(120, 125, board, &[], &p, &[(tile.clone(), opacity)]);
+            let alpha: u64 = pixels[..120 * 50 * 4]
+                .chunks_exact(4)
+                .map(|px| px[3] as u64)
+                .sum();
+            assert!(alpha < prev);
+            if opacity == 0. {
+                assert_eq!(alpha, 0);
+            }
+            prev = alpha;
         }
     }
     #[test]

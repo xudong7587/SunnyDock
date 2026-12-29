@@ -70,6 +70,7 @@ partial class SunnyStart {
         }
         cloaked=false;presented=true;
         if(!preview&&!Shell.StudioTesting&&!window.IsActive)window.Activate();
+        if(!preview&&NativeTools.ResidentStart)NativeTools.RaiseDock(surfaceHandle);
     }
     void ReleaseSurface(Window window){
         // Cancelled opens may not have reached the render callbacks.

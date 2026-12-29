@@ -170,13 +170,17 @@ sealed class LiveLens {
     }
 
     // A popup is initially hidden. Capture its exact bounds just once.
-    public bool PaintPopup(){
+    public bool PaintPopup(Finish widget=null){
         if(plate.ActualWidth<1||plate.ActualHeight<1||PresentationSource.FromVisual(plate)==null)return false;
         int style=Looks.data.mode;
-        var f=Glass.PopupFinish(Looks.Now,style);
+        var f=Glass.PopupFinish(widget??Looks.Now,style);
+        if(widget!=null)f.frost=Math.Max(f.frost,64);
         Coat(f,style);
         root.Opacity=0;
-        root.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>SamplePopup(f,style)));
+        // On the resident path Loaded already has the final placement.
+        // Start sampling before WPF submits an entirely transparent frame.
+        if(NativeTools.ResidentStart)SamplePopup(f,style);
+        else root.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>SamplePopup(f,style)));
         return true;
     }
     async void SamplePopup(Finish f,int style){
@@ -191,7 +195,9 @@ sealed class LiveLens {
                 lens.Render(raw,rect.W,rect.H);
                 return lens.Snapshot();
             });
-            if(await Task.WhenAny(capture,Task.Delay(220))!=capture)return;
+            // A stalled desktop readback must not hold the whole grid
+            // invisible. Discard a late image rather than sampling ourselves.
+            if(await Task.WhenAny(capture,Task.Delay(NativeTools.ResidentStart?40:220))!=capture)return;
             var frame=await capture;
             if(plate.IsVisible&&frame!=null)plate.Background=frame;
         }catch(Exception ex){Shell.Log("Glass sample: "+ex.GetType().Name);}

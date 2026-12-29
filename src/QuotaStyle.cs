@@ -32,7 +32,7 @@ public partial class Settings {
     void QuotaChoices(){
         var panel=new StackPanel{Margin=new Thickness(15,11,15,12)};
         var header=new DockPanel{Margin=new Thickness(1,0,1,9)};
-        Right(header,T("样式预览 · 玻璃随默认按钮一起调节",12,Mute));
+        Right(header,T("图标和用量浮窗共用样式",12,Mute));
         header.Children.Add(T("Codex 用量样式",14,Ink,true));
         panel.Children.Add(header);
         var choices=new UniformGrid{Columns=3,Rows=1,Margin=new Thickness(-4,0,-4,0)};
