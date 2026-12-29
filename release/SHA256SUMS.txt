@@ -1,1 +1,1 @@
-2f9ea2426606fdc4d4f879919f49d72f6c1fdfdf3b74dd5eab1ba60c6f3677fd  SunnyDock-Setup-x64.exe
+ef9d891f34024c5b1c6596a20719e6c87e03f8cb893a4a8787dc033bea53f6bc  SunnyDock-Setup-x64.exe

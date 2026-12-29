@@ -74,6 +74,8 @@ pub struct Flyouts {
     dwell: Dwell,
     auto: Option<Target>,
     pending: Option<(Anchor, Instant)>,
+    tray_preview: Option<(Anchor, Instant)>,
+    tray_release: Option<POINT>,
 }
 impl Flyouts {
     unsafe fn connect(&mut self, host: &menu::Menu) -> bool {
@@ -120,16 +122,116 @@ impl Flyouts {
         let mut rect = zeroed();
         (IsWindowVisible(window) != 0 && GetWindowRect(window, &mut rect) != 0).then_some(rect)
     }
-    pub unsafe fn accept_drop(&mut self, host: &menu::Menu, token: usize, slot: isize) {
+    // Dragging to the chevron bypasses ordinary hover dwell. Only post a
+    // preview on entry; neither this nor its matching cleanup requests a move.
+    pub unsafe fn preview_tray(
+        &mut self,
+        host: &menu::Menu,
+        views: &[View],
+        p: POINT,
+        now: Instant,
+    ) {
+        let over = views
+            .iter()
+            .find_map(|v| Anchor::hit(v, p).filter(|a| a.target.kind == 2));
+        let popup = self.tray_popup();
+        let inside =
+            popup.is_some_and(|r| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom);
+        if let Some((a, last)) = self.tray_preview {
+            if over.is_some_and(|b| b.target != a.target) {
+                self.end_tray_preview(host, false);
+            } else {
+                // Allow even a slow crossing of the gap between the tile and
+                // the popup. Brief excursions should not flash the window.
+                let bridge = popup.is_some_and(|r| {
+                    p.x >= r.left.min(a.x)
+                        && p.x <= r.right.max(a.x)
+                        && p.y >= r.bottom.min(a.y)
+                        && p.y <= r.bottom.max(a.y)
+                });
+                if over.is_some() || inside || bridge {
+                    self.tray_preview = Some((a, now));
+                } else if now.saturating_duration_since(last) >= Duration::from_millis(240) {
+                    self.end_tray_preview(host, false);
+                }
+                return;
+            }
+        }
+        // A panel may already be pinned open. Entering it directly must
+        // preview the same insertion without toggling or moving the panel.
+        let a = over.or_else(|| {
+            if !inside {
+                return None;
+            }
+            views.iter().find_map(|v| {
+                if v.hidden
+                    || p.x < v.s.l
+                    || p.x >= v.s.l + v.s.w
+                    || p.y < v.s.t
+                    || p.y >= v.s.t + v.s.h
+                {
+                    return None;
+                }
+                v.layout
+                    .tiles
+                    .iter()
+                    .position(|t| t.key == "up")
+                    .map(|i| Anchor::at(v, i, 2))
+            })
+        });
+        if let Some(a) = a {
+            if self.connect(host) && self.send(16, Some(a)) {
+                self.tray_preview = Some((a, now));
+                self.dwell.click(a.target);
+            }
+        }
+    }
+    pub unsafe fn end_tray_preview(&mut self, host: &menu::Menu, committed: bool) {
+        if self.tray_preview.take().is_some() && self.connect(host) {
+            PostMessageW(self.port as HWND, MESSAGE + 17, committed as usize, 0);
+        }
+    }
+    fn tray_released(&mut self, p: POINT) {
+        self.tray_release = Some(p);
+        self.auto = None;
+        self.dwell = Dwell::default();
+        if self.pending.is_some_and(|(a, _)| a.target.kind == 2) {
+            self.pending = None;
+        }
+    }
+    // The row can shift underneath a stationary pointer as the tray scan
+    // arrives. This isn't another hover. A click always bypasses this guard.
+    fn block_tray_hover(&mut self, p: POINT, next: Option<Target>) -> bool {
+        let Some(release) = self.tray_release else {
+            return false;
+        };
+        let still = p.x.abs_diff(release.x) <= 3 && p.y.abs_diff(release.y) <= 3;
+        if !still {
+            self.tray_release = None;
+        }
+        if let Some(up) = next.filter(|a| still && a.kind == 2) {
+            self.dwell.click(up);
+            return true;
+        }
+        false
+    }
+    pub unsafe fn accept_drop(&mut self, host: &menu::Menu, token: usize, slot: isize, p: POINT) {
         if (1..=i32::MAX as usize).contains(&token)
             && self.connect(host)
             && self.tray_drag() == token
+            && PostMessageW(self.port as HWND, MESSAGE + 12, token, slot) != 0
         {
-            PostMessageW(self.port as HWND, MESSAGE + 12, token, slot);
+            self.tray_released(p);
         }
     }
-    pub unsafe fn move_tray(&mut self, host: &menu::Menu, id: u32, slot: isize) -> bool {
-        self.connect(host) && PostMessageW(self.port as HWND, MESSAGE + 13, id as usize, slot) != 0
+    pub unsafe fn move_tray(&mut self, host: &menu::Menu, id: u32, slot: isize, p: POINT) -> bool {
+        if !self.connect(host)
+            || PostMessageW(self.port as HWND, MESSAGE + 13, id as usize, slot) == 0
+        {
+            return false;
+        }
+        self.tray_released(p);
+        true
     }
     // A result must never create, activate or reopen a panel.
     pub unsafe fn quota_result(&self, host: &menu::Menu, id: usize, code: isize) {
@@ -144,6 +246,7 @@ impl Flyouts {
     }
     pub fn close(&mut self, host: &menu::Menu) {
         self.pending = None;
+        self.tray_preview = None;
         self.auto = None;
         self.dwell.deadline = None;
         unsafe {
@@ -154,6 +257,7 @@ impl Flyouts {
     }
     pub fn click(&mut self, host: &mut menu::Menu, v: &View, i: usize, kind: u32) {
         let a = Anchor::at(v, i, kind);
+        self.tray_release = None;
         self.dwell.click(a.target);
         self.auto = None;
         host.ensure_host(v);
@@ -188,6 +292,9 @@ impl Flyouts {
         }
         let anchor = views.iter().find_map(|v| Anchor::hit(v, p));
         let next = anchor.map(|a| a.target);
+        if self.block_tray_hover(p, next) {
+            return;
+        }
         let prev = self.dwell.over;
         if self.dwell.enter(next, now) && self.auto.is_some() && self.connect(host) {
             if prev == self.auto {
@@ -228,6 +335,27 @@ impl Flyouts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tray_reflow_under_pointer_cannot_reopen_the_popup() {
+        let now = Instant::now();
+        let up = Some(Target { view: 4, kind: 2 });
+        let at = POINT { x: -191, y: 832 };
+        let mut fly = Flyouts::default();
+        fly.dwell.enter(up, now);
+        fly.auto = up;
+        fly.tray_released(at);
+        assert!(fly.auto.is_none());
+        assert!(!fly.block_tray_hover(at, None));
+        assert!(fly.block_tray_hover(at, up));
+        assert!(fly.block_tray_hover(POINT { x: -192, y: 833 }, up));
+        assert!(!fly.dwell.due(now + DELAY * 3));
+        // A small move inside the button is not a second entry either.
+        assert!(!fly.block_tray_hover(POINT { x: -183, y: 832 }, up));
+        assert!(!fly.dwell.enter(up, now + DELAY * 4));
+        assert!(fly.dwell.enter(None, now + DELAY * 5));
+        assert!(fly.dwell.enter(up, now + DELAY * 6));
+        assert!(fly.dwell.due(now + DELAY * 7));
+    }
     #[test]
     fn dwell_is_continuous_and_single_shot_per_monitor() {
         let now = Instant::now();

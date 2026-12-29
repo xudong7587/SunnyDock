@@ -56,11 +56,11 @@ internal static class Widgets {
     }
     // Explorer can promote a software icon to its taskbar. Keep that action
     // in our popup with its actual owner, identity and Explorer location.
-    internal static List<TrayItem> OverflowItems(){
+    internal static List<TrayItem> OverflowItems(TrayItem preview=null){
         var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         return DockTray.Hidden.Concat(Shell.tray.Where(t=>IsWallpaper(t.Key)||!Enabled(t.Key)||
-                (TrayPin.Pinned(t.PinKey)&&!Enabled(t.PinKey))))
-            .Where(t=>TrayPin.Valid(t.Key)&&!TrayPin.OnDock(t)&&seen.Add(t.PinKey)).ToList();
+                (TrayPin.Pinned(t.PinKey)&&!Enabled(t.PinKey))||t==preview))
+            .Where(t=>TrayPin.Valid(t.Key)&&(!TrayPin.OnDock(t)||t==preview)&&seen.Add(t.PinKey)).ToList();
     }
     internal static string Name(string key){
         switch(key){

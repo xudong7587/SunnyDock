@@ -49,7 +49,21 @@ fn pixel(p: tiny_skia::PremultipliedColorU8) -> u64 {
         p.alpha(),
     ]))
 }
-pub(super) fn draw(dst: &mut Pixmap, src: &Pixmap, x: f32, y: f32, size: f32) {
+// Only scale premultiplied colour, leaving the original silhouette, shadow
+// opacity and the glass behind each icon untouched.
+#[inline(always)]
+fn dim(pixel: u64, light: u16) -> u64 {
+    const RGB: u64 = 0x000000ff00ff00ff;
+    (pixel & !RGB) | ((((pixel & RGB) * light as u64 + ROUND) >> 8) & RGB)
+}
+pub(super) fn draw<const DIM: bool>(
+    dst: &mut Pixmap,
+    src: &Pixmap,
+    x: f32,
+    y: f32,
+    size: f32,
+    light: u16,
+) {
     let (w, h) = (dst.width() as usize, dst.height() as usize);
     let sw = src.width() as usize;
     let left = x.floor().max(0.) as usize;
@@ -83,13 +97,25 @@ pub(super) fn draw(dst: &mut Pixmap, src: &Pixmap, x: f32, y: f32, size: f32) {
         for (d, &(u, fx)) in dst[row * w + left..row * w + right].iter_mut().zip(&taps) {
             let a = lerp(pixel(above[u]), pixel(above[u + 1]), fx);
             let b = lerp(pixel(below[u]), pixel(below[u + 1]), fx);
-            compose(d, lerp(a, b, fy));
+            let px = lerp(a, b, fy);
+            compose(d, if DIM { dim(px, light) } else { px });
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dim_keeps_transparency_and_does_not_tint() {
+        for a in 0..=255u8 {
+            let p = expand(u32::from_le_bytes([a, a / 2, 0, a]));
+            assert_eq!(dim(p, 256), p);
+            let [r, g, b, alpha] = pack(dim(p, 171)).to_le_bytes();
+            assert_eq!((b, alpha), (0, a));
+            assert_eq!(r, ((a as u32 * 171 + 128) >> 8) as u8);
+            assert_eq!(g, ((a as u32 / 2 * 171 + 128) >> 8) as u8);
+        }
+    }
     #[test]
     fn channels_match_reference() {
         for n in 0..=255u8 {

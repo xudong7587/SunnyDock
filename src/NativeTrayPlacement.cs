@@ -42,10 +42,14 @@ internal static class NativeTrayPlacement {
         if(live==null||!live.Identity.Equals(item.Identity)||!Widgets.OverflowItems().Contains(live))return false;
         return Place(live.PinKey,index);
     }
-    internal static bool Move(uint id,int index){
+    internal static string Find(uint id){
         var matches=NativeTray.Visible().Where(k=>TrayPin.Valid(k)&&Id(k)==id).Take(2).ToArray();
-        if(matches.Length!=1)return false;
-        if(index==-1){TrayPin.Unpin(matches[0]);return true;}
-        return Place(matches[0],index);
+        return matches.Length==1?matches[0]:null;
+    }
+    internal static bool Move(uint id,int index){
+        var key=Find(id);
+        if(key==null)return false;
+        if(index==-1){TrayPin.Unpin(key);return true;}
+        return Place(key,index);
     }
 }

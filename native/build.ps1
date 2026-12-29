@@ -3,10 +3,11 @@ param(
     [switch]$Offline,
     [switch]$SkipTools,
     [switch]$Tests,
-    [string]$OutDir = (Join-Path $PSScriptRoot 'dist')
+    [string]$OutDir
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$OutDir) { $OutDir = Join-Path $PSScriptRoot 'dist' }
 $root = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $root 'src'
 $buildTools = Join-Path $source 'build.ps1'

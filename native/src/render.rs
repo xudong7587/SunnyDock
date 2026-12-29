@@ -13,6 +13,7 @@ mod blit;
 mod faces;
 mod logo;
 mod optics;
+mod reorder;
 use crate::backdrop::Edges;
 mod texture;
 use faces::*;
@@ -35,6 +36,8 @@ struct Sprite {
 
 pub struct Renderer {
     pub tray_marker: Option<i32>,
+    pub returned: Option<String>,
+    pub drag: reorder::Feedback,
     frame: Pixmap,
     board: Option<Plate>,
     edges: Option<Edges>,
@@ -140,6 +143,8 @@ impl Renderer {
     pub fn new() -> Self {
         Self {
             tray_marker: None,
+            returned: None,
+            drag: reorder::Feedback::default(),
             frame: Pixmap::new(1, 1).unwrap(),
             board: None,
             edges: None,
@@ -149,12 +154,14 @@ impl Renderer {
         }
     }
 
-    pub fn tray_sprite(&self, key: &str, side: u32) -> Option<Vec<u8>> {
-        let mut pixels = resample(&self.cache.get(key)?.master, side, side).take();
-        for c in &mut pixels {
-            *c = ((*c as u16 * 205) / 255) as u8;
-        }
-        Some(pixels)
+    pub fn drag_sprite(&self, key: &str, size: f32) -> Option<(i32, Vec<u8>)> {
+        let side = (size * (1. + 2. * PAD as f32 / UNIT))
+            .round()
+            .clamp(12., 512.) as u32;
+        Some((
+            side as i32,
+            resample(&self.cache.get(key)?.master, side, side).take(),
+        ))
     }
 
     pub fn set_edges(&mut self, new: Option<Edges>) -> bool {
@@ -214,7 +221,7 @@ impl Renderer {
         // Reuse the last rendered sprite while its slot closes. Exiting
         // tiles are no longer interactive or part of the running app list.
         for (tile, alpha) in exits {
-            if tile.size < 0.5 || *alpha <= 0. {
+            if tile.size < 0.5 || *alpha <= 0. || self.returned.as_ref() == Some(&tile.key) {
                 continue;
             }
             let Some(item) = self.cache.get(&tile.key) else {
@@ -278,10 +285,18 @@ impl Renderer {
         }
         let backing = &self.backing.as_ref().unwrap().1;
         let now = crate::local_now();
-        for tile in tiles {
-            if tile.size <= 0. {
+        let light = self.drag.light();
+        if let Some(gap) = self.drag.gap.and_then(|i| tiles.get(i)) {
+            drop_slot(&mut self.frame, gap);
+        }
+        for (i, tile) in tiles.iter().enumerate() {
+            if tile.size <= 0.
+                || Some(i) == self.drag.held
+                || self.returned.as_ref() == Some(&tile.key)
+            {
                 continue;
             }
+            let [tx, ty, size] = self.drag.pose(tiles, i);
             let id = stamp(tile, prefs, &now);
             if self.cache.get(&tile.key).map(|e| e.stamp) != Some(id) {
                 self.cache
@@ -289,7 +304,7 @@ impl Renderer {
             }
             let item = self.cache.get_mut(&tile.key).unwrap();
             if let (Some(_), Some(mask)) = (&item.ink, &self.cutout) {
-                let k = tile.size / UNIT;
+                let k = size / UNIT;
                 self.frame.draw_pixmap(
                     0,
                     0,
@@ -299,14 +314,14 @@ impl Renderer {
                         quality: FilterQuality::Bilinear,
                         ..Default::default()
                     },
-                    Transform::from_row(k, 0., 0., k, tile.x, tile.y),
+                    Transform::from_row(k, 0., 0., k, tx, ty),
                     None,
                 );
             }
-            let margin = tile.size * PAD as f32 / UNIT;
-            let side = tile.size + 2. * margin;
-            let left = tile.x - margin;
-            let top = tile.y - margin;
+            let margin = size * PAD as f32 / UNIT;
+            let side = size + 2. * margin;
+            let left = tx - margin;
+            let top = ty - margin;
             // Cache one resting size. A hover never grows the cache, even on
             // high-refresh-rate screens or when crossing between monitors.
             let n = side.round().max(1.) as u32;
@@ -314,6 +329,9 @@ impl Renderer {
                 item.rest = Some(resample(&item.master, n, n));
             }
             match &item.rest {
+                _ if light < 256 => {
+                    blit::draw::<true>(&mut self.frame, &item.master, left, top, side, light)
+                }
                 Some(img) if img.width() == n && exits.is_empty() => {
                     self.frame.draw_pixmap(
                         left.round() as i32,
@@ -324,23 +342,16 @@ impl Renderer {
                         None,
                     );
                 }
-                _ => blit::draw(&mut self.frame, &item.master, left, top, side),
+                _ => blit::draw::<false>(&mut self.frame, &item.master, left, top, side, 256),
             }
             if tile.key == "clock" && tile.art.is_none() && !matches!(prefs.clock, 3 | 4) {
-                hands(
-                    &mut self.frame,
-                    prefs.clock,
-                    &now,
-                    tile.x,
-                    tile.y,
-                    tile.size,
-                );
+                hands(&mut self.frame, prefs.clock, &now, tx, ty, size);
             }
             if tile.running {
                 let r = (h / 54.).max(1.3);
                 dot(
                     &mut self.frame,
-                    tile.x + tile.size * 0.5,
+                    tx + size * 0.5,
                     y + h * 0.946,
                     r,
                     ink,
@@ -362,6 +373,42 @@ impl Renderer {
             }
         }
         self.frame.data()
+    }
+}
+
+fn drop_slot(dst: &mut Pixmap, t: &Tile) {
+    let (x, y, s) = (t.x, t.y, t.size);
+    let r = s * 0.24;
+    let mut path = PathBuilder::new();
+    path.move_to(x + r, y);
+    path.line_to(x + s - r, y);
+    path.quad_to(x + s, y, x + s, y + r);
+    path.line_to(x + s, y + s - r);
+    path.quad_to(x + s, y + s, x + s - r, y + s);
+    path.line_to(x + r, y + s);
+    path.quad_to(x, y + s, x, y + s - r);
+    path.line_to(x, y + r);
+    path.quad_to(x, y, x + r, y);
+    path.close();
+    if let Some(path) = path.finish() {
+        dst.fill_path(
+            &path,
+            &solid(0xffeca8, 40),
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+        let stroke = tiny_skia::Stroke {
+            width: (s / 42.).clamp(1., 3.),
+            ..Default::default()
+        };
+        dst.stroke_path(
+            &path,
+            &solid(0xfff6df, 165),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
     }
 }
 

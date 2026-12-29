@@ -99,9 +99,15 @@ public partial class Dock {
     }
  }
  internal Action<Grid,Popup,TrayItem> bindResidentTrayEntry;
+ internal uint? residentTrayPreview;
  void BindTrayEntry(Grid button,Popup popup,TrayItem entry){
-    button.ToolTip=entry.Name+"\n右键打开应用菜单 · Shift+右键管理固定"+
+    var hint=entry.Name+"\n右键打开应用菜单 · Shift+右键管理固定"+
         (bindResidentTrayEntry!=null?"\n拖到 Dock 分隔线右侧常驻，拖回展开按钮取消":Shell.NativeMode?"":" · 拖到 Dock 固定");
+    if(bindResidentTrayEntry!=null){
+       var tip=new ToolTip{Content=hint};
+       button.ToolTip=tip;
+       button.Unloaded+=delegate{tip.IsOpen=false;};
+    }else button.ToolTip=hint;
     System.Windows.Automation.AutomationProperties.SetName(button,entry.Name);
     if(bindResidentTrayEntry!=null)bindResidentTrayEntry(button,popup,entry);
     else BindLocalTrayPress(button,popup,entry);
@@ -169,8 +175,11 @@ public partial class Dock {
     popup.IsOpen=true;
  }
  void FillOverflow(Popup popup,FrameworkElement target,bool waiting){
-    var list=Widgets.OverflowItems();
-    int cols=Math.Min(6,Math.Max(1,(int)Math.Ceiling(Math.Sqrt(list.Count*1.35))));
+    var pending=residentTrayPreview.HasValue?TrayPin.Resolve(NativeTrayPlacement.Find(residentTrayPreview.Value)):null;
+    var list=Widgets.OverflowItems(pending);
+    bool placeholder=residentTrayPreview.HasValue&&pending==null;
+    int count=list.Count+(placeholder?1:0);
+    int cols=Math.Min(6,Math.Max(1,(int)Math.Ceiling(Math.Sqrt(count*1.35))));
     // Keep the icons out of the shadow effect's offscreen surface. In
     // particular, don't resample the entire popup on each hover frame.
     var surface=new Grid{UseLayoutRounding=true,SnapsToDevicePixels=true,Background=Brushes.Transparent};
@@ -192,6 +201,13 @@ public partial class Dock {
        // Keep the hit area fixed; only the original image scales on hover.
        var b=new Grid{Width=46,Height=46,Background=Brushes.Transparent,Cursor=Cursors.Hand};
        b.Children.Add(glyph);
+       if(residentTrayPreview.HasValue){
+          b.IsHitTestVisible=false;
+          if(entry==pending)MarkTrayReturn(b);
+          else ShadeTrayEntry(b,true);
+          grid.Children.Add(b);
+          continue;
+       }
        var zoom=new ScaleTransform();glyph.RenderTransformOrigin=new Point(.5,.5);glyph.RenderTransform=zoom;
        Action<double> scale=delegate(double value){
           if(!SystemParameters.ClientAreaAnimation){zoom.ScaleX=zoom.ScaleY=value;return;}
@@ -203,7 +219,14 @@ public partial class Dock {
        b.MouseLeave+=delegate{scale(1);};
        BindTrayEntry(b,popup,entry);grid.Children.Add(b);
     }
-    if(list.Count==0){var wait=Skin.Label(waiting?"正在读取托盘图标…":"暂无隐藏图标",13);wait.Margin=new Thickness(10);grid.Children.Add(wait);}
+    if(placeholder){
+       // The first Explorer scan may still be running. Keep a visible
+       // target for this drop without making up a tray identity.
+       var b=new Grid{Width=46,Height=46,IsHitTestVisible=false};
+       b.Children.Add(Skin.Mark("\uE710",20,"#286ABF"));
+       MarkTrayReturn(b);grid.Children.Add(b);
+    }
+    if(count==0){var wait=Skin.Label(waiting?"正在读取托盘图标…":"暂无隐藏图标",13);wait.Margin=new Thickness(10);grid.Children.Add(wait);}
     double z=Math.Min(1.35,Math.Max(.88,k));
     var host=new Border{Child=surface,Padding=new Thickness(15),LayoutTransform=new ScaleTransform(z,z)};
     host.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));

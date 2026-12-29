@@ -1,4 +1,4 @@
-# SunnyDock 1.2.11
+# SunnyDock 1.2.12
 
 适用于 Windows 11 x64 的桌面 Dock。支持悬停放大、窗口预览、拖动排序、托盘、时钟、日历和自定义开始菜单。
 
@@ -8,12 +8,21 @@
 
 [在官网亲手试试悬停放大 →](https://dunn.fun/sunnydock/#try-dock)　移动鼠标或用手指滑动。也可以按 Tab 聚焦，再用左右方向键移动，按 Esc 复位。
 
+[观看窗口动效循环演示 →](https://dunn.fun/sunnydock/#window-motion)　从打开、最大化和最小化，到关闭最后一扇窗口时的图标补位。
+
+## 1.2.12 更新
+
+- **拖动应用时预览顺序**　抓起图标时轻摆一下，图标跟随鼠标按下的位置移动。分隔线左侧的其他应用平滑让位，反向拖动也能随时调整。
+- **松手才保存**　拖动时其他图标稍微变暗，方便看清落点。按 Esc 或在无效区域松手即可取消。调整顺序不会改变应用的固定状态。
+- **拖回托盘时预览落点**　把右侧常驻的托盘图标拖到「展开」按钮上，面板会立即打开并高亮目标。松在按钮或面板上即可收回。
+- **拖完自动收起**　修复拖出最后一个图标后留下空卡片、拖回后面板停留在屏幕底部的问题。图标补位时，即使「展开」移到了鼠标下方，面板也不会自行重开。
+
 ## 独立主题
 
 [![拟物主题图标预览](docs/sunnydock/skeuomorphic.webp)](https://dunn.fun/sunnydock/#skeuomorphic)
 
-- [下载「拟物」](https://github.com/xudong7587/SunnyDock/releases/download/v1.2.11/SunnyDock-Skeuomorphic-x64.exe) · 7.9 MiB，181 张图标，189 条匹配规则。图片用 WebP 压缩，保留完整透明通道。如果系统缺少解码器，请按导入工具的提示安装微软的「WebP 图像扩展」。
-- [下载「柔光玻璃」](https://github.com/xudong7587/SunnyDock/releases/download/v1.2.11/SunnyDock-Soft-Glass-x64.exe) · 已经导入的用户无需重复下载。
+- [下载「拟物」](https://github.com/xudong7587/SunnyDock/releases/download/v1.2.12/SunnyDock-Skeuomorphic-x64.exe) · 7.9 MiB，181 张图标，189 条匹配规则。图片用 WebP 压缩，保留完整透明通道。如果系统缺少解码器，请按导入工具的提示安装微软的「WebP 图像扩展」。
+- [下载「柔光玻璃」](https://github.com/xudong7587/SunnyDock/releases/download/v1.2.12/SunnyDock-Soft-Glass-x64.exe) · 已经导入的用户无需重复下载。
 
 个人开发者的服务器带宽有限，建议优先使用 GitHub。连接不畅时可用[官网备用下载](https://dunn.fun/sunnydock/#icons)。
 

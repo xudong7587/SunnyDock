@@ -141,6 +141,22 @@ impl View {
     }
     unsafe fn update(&mut self, m: &Model) -> bool {
         let mut l = Layout::new(m, &self.s);
+        if self.r.returned.as_ref().is_some_and(|key| {
+            !self.layout.tiles.iter().any(|t| t.key == *key)
+                && l.tiles.iter().any(|t| t.key == *key)
+        }) {
+            // The same tray item was already pinned back.
+            self.r.returned = None;
+        }
+        if self
+            .layout
+            .tiles
+            .iter()
+            .map(|t| &t.key)
+            .ne(l.tiles.iter().map(|t| &t.key))
+        {
+            self.r.drag.reset_slots();
+        }
         let mut animate: BOOL = 1;
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
@@ -193,14 +209,17 @@ impl View {
         } else {
             None
         };
+        let dt = now
+            .duration_since(self.last)
+            .as_secs_f32()
+            .clamp(0.001, 0.032);
         if over != self.hover || self.moving {
-            self.moving = l.step(
-                over,
-                now.duration_since(self.last)
-                    .as_secs_f32()
-                    .clamp(0.001, 0.032),
-            );
+            self.moving = l.step(over, dt);
             self.hover = over;
+            self.dirty = true;
+        }
+        if self.r.drag.step(dt) {
+            self.moving = true;
             self.dirty = true;
         }
         self.last = now;
@@ -500,7 +519,7 @@ fn scan(
     profile: PathBuf,
     smoke: bool,
     refresh: Arc<AtomicU32>,
-) -> (mpsc::Receiver<Model>, mpsc::SyncSender<()>) {
+) -> (mpsc::Receiver<(Instant, Model)>, mpsc::SyncSender<()>) {
     let ui = unsafe { GetCurrentThreadId() };
     let (wake, events) = mpsc::sync_channel(1);
     let (tx, rx) = mpsc::sync_channel(1);
@@ -510,6 +529,7 @@ fn scan(
         let mut c = initial_config(&profile);
         let mut ink = vec![];
         loop {
+            let started = Instant::now();
             if let Some(v) = json(profile.join("glass.json")) {
                 c = v
             }
@@ -525,7 +545,7 @@ fn scan(
             }
             model.contrast(&ink);
             ink.clone_from(&model.ink);
-            if tx.send(model).is_err() {
+            if tx.send((started, model)).is_err() {
                 break;
             }
             unsafe {
@@ -619,6 +639,29 @@ impl Drop for Recovery {
     }
 }
 
+// The file is written once, on release. Reflect that exact permutation
+// immediately, without waiting for a window scan or restarting hover motion.
+fn commit_app(m: &mut Model, views: &mut [View], from: usize, to: usize, dir: &Path) -> bool {
+    if from == to
+        || m.app(from).is_none()
+        || m.app(to).is_none()
+        || !apps::move_app(&m.apps, from - 1, to - 1, dir)
+    {
+        return false;
+    }
+    let app = m.apps.remove(from - 1);
+    m.apps.insert(to - 1, app);
+    let tile = m.tiles.remove(from);
+    m.tiles.insert(to, tile);
+    for v in views {
+        v.r.drag.commit(from, to);
+        v.layout.commit_app(from, to);
+        v.dirty = true;
+        v.moving = true;
+    }
+    true
+}
+
 unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> bool {
     if !register() {
         return false;
@@ -633,7 +676,9 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
     let shell_event = RegisterWindowMessageW(windows_sys::w!("SHELLHOOK"));
     let mut m = rx
         .recv_timeout(Duration::from_millis(2200))
+        .map(|(_, m)| m)
         .unwrap_or_else(|_| Model::new(&dir, initial_config(&dir), vec![]));
+    let mut order_saved = None;
     let mut views: Vec<_> = screens(m.primary)
         .into_iter()
         .map(|s| View::new(s, &m))
@@ -780,8 +825,11 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
         }
         if msg.message == WM_APP + 29 && !smoke {
             if views.iter().any(|v| v.h == msg.hwnd) {
-                let slot = tray_drag::slot(&views, tray_drag::unpack(msg.lParam));
-                panels.flyouts.accept_drop(&panels.start, msg.wParam, slot);
+                let release = tray_drag::unpack(msg.lParam);
+                let slot = tray_drag::slot(&views, release);
+                panels
+                    .flyouts
+                    .accept_drop(&panels.start, msg.wParam, slot, release);
             }
             continue;
         }
@@ -838,24 +886,61 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
             next_check = now;
         }
         let tick = msg.message == WM_APP + 22;
-        let mut tracking_tray = false;
+        let mut tracking_drag = false;
         if let Some((n, i, down)) = press {
             let v = &views[n];
             if GetCapture() != v.h {
+                panels.flyouts.end_tray_preview(&panels.start, false);
                 press = None;
                 dragging = None;
             } else if (tick
                 || (v.h == msg.hwnd && matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONUP)))
-                && m.tiles[i].key.starts_with("tray:")
+                && (m.app(i).is_some() || m.tiles[i].key.starts_with("tray:"))
             {
-                tracking_tray = true;
-                let moved = dragging.is_some() || tray_drag::beyond(v, i, down, p);
-                let cancel = GetAsyncKeyState(VK_ESCAPE as i32) < 0;
-                let release = msg.message == WM_LBUTTONUP || (tick && !tray_drag::primary_down());
-                if cancel || (moved && release) {
-                    if !cancel && tray_drag::request(&views, &mut panels, &m.tiles[i].key, p) {
-                        move_expiry = Some(now + Duration::from_secs(2));
+                tracking_drag = true;
+                let tray = m.tiles[i].key.starts_with("tray:");
+                let p = if msg.message == WM_MOUSEMOVE {
+                    point
+                } else {
+                    p
+                };
+                let moved = dragging.is_some() || tray_drag::beyond(v, down, p);
+                let cancel = GetAsyncKeyState(VK_ESCAPE as i32) < 0 || v.hidden;
+                let release = msg.message == WM_LBUTTONUP
+                    || (tick
+                        && !tray_drag::primary_down()
+                        && PeekMessageW(
+                            &mut zeroed(),
+                            v.h,
+                            WM_LBUTTONUP,
+                            WM_LBUTTONUP,
+                            PM_NOREMOVE,
+                        ) == 0);
+                if cancel || (release && (moved || tick)) {
+                    let mut returned = false;
+                    if !cancel && moved && tray {
+                        let to_popup = tray_drag::returning(&views, &panels, p);
+                        if tray_drag::request(&views, &mut panels, &m.tiles[i].key, p) {
+                            returned = to_popup;
+                            // The helper saves tray placement asynchronously.
+                            // Keep the returned icon in the panel, avoiding a
+                            // flash and an extra exit animation on the Dock.
+                            for view in &mut views {
+                                view.r.returned = returned.then(|| m.tiles[i].key.clone());
+                                view.dirty = true;
+                            }
+                            move_expiry = Some(now + Duration::from_secs(2));
+                        }
+                    } else if !cancel && moved {
+                        let last = dragging.as_ref().and_then(|d| d.target);
+                        if let Some((_, to)) = tray_drag::app_target(&views, p, last) {
+                            if commit_app(&mut m, &mut views, i, to, &dir) {
+                                order_saved = Some(Instant::now());
+                                let _ = wake.try_send(());
+                            }
+                        }
                     }
+                    panels.flyouts.end_tray_preview(&panels.start, returned);
                     dragging = None;
                     press = None;
                     ReleaseCapture();
@@ -866,17 +951,25 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                         continue;
                     }
                 } else if moved {
-                    if let Some(drag) = &dragging {
-                        drag.track(p);
+                    let drag =
+                        dragging.get_or_insert_with(|| tray_drag::Drag::new(v, i, down, p, now));
+                    if tray {
+                        if tick {
+                            panels.flyouts.preview_tray(&panels.start, &views, p, now);
+                        }
                     } else {
-                        dragging = Some(tray_drag::Drag::new(v, i, p));
+                        drag.target = tray_drag::app_target(&views, p, drag.target);
                     }
+                    drag.track(p, now, tray && panels.flyouts.tray_popup().is_some());
                 }
             }
         }
         if tick {
             if move_expiry.is_some_and(|until| now >= until) {
                 tray_drag::clear(views[0].h);
+                for view in &mut views {
+                    view.dirty |= view.r.returned.take().is_some();
+                }
                 move_expiry = None;
             }
             if smoke && now.duration_since(began).as_secs() >= 15 {
@@ -889,7 +982,14 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                 panels.open("settings", &views[0], 0);
             }
             if press.is_none() {
-                if let Ok(mut new) = rx.try_recv() {
+                // A scan may have been queued before the press. Never undo a
+                // completed drop for one frame while waiting for a fresh scan.
+                if let Some((_, mut new)) = rx
+                    .try_recv()
+                    .ok()
+                    .filter(|(t, _)| order_saved.is_none_or(|s| *t >= s))
+                {
+                    order_saved = None;
                     new.prefs.material =
                         glass::Preview::reconcile(&mut preview, new.prefs.material, now);
                     if new.prefs.material != m.prefs.material || !new.same(&m) {
@@ -978,8 +1078,21 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
             let day = t.div_euclid(86400) != second.div_euclid(86400);
             second = t;
             let inbound = !smoke && panels.flyouts.tray_drag() != 0;
-            for v in &mut views {
-                tray_drag::marker(v, p, inbound, dragging.is_some());
+            for (n, v) in views.iter_mut().enumerate() {
+                let drag = dragging.as_ref();
+                tray_drag::marker(v, p, inbound, drag.is_some_and(|d| d.tray));
+                let mut held = None;
+                let mut gap = None;
+                if let (Some((source, i, _)), Some(d)) = (press, drag.filter(|d| d.visible())) {
+                    let (target, slot) = d.target.unwrap_or((source, i));
+                    if n == target {
+                        held = Some(i);
+                        gap = (!d.tray).then_some(slot);
+                    }
+                }
+                v.dirty |=
+                    v.r.drag
+                        .set(inbound || drag.is_some(), held, gap, v.layout.tiles.len());
                 if !v.tick(p, now, changed, day, smoke) {
                     return false;
                 }
@@ -997,7 +1110,7 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
             let period = rate.map_or(Duration::from_millis(145), |hz| {
                 Duration::from_secs_f64(1. / hz as f64)
             });
-            let period = if inbound || tracking_tray {
+            let period = if inbound || tracking_drag {
                 period.min(Duration::from_millis(16))
             } else if press.is_none() {
                 panels.flyouts.interval(now, period)
@@ -1069,7 +1182,9 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                         if let Some(i) = hit {
                             press = Some((n, i, p));
                             SetCapture(v.h);
-                            if m.tiles[i].key.starts_with("tray:") && !ticker.arm(None) {
+                            if (m.app(i).is_some() || m.tiles[i].key.starts_with("tray:"))
+                                && !ticker.arm(None)
+                            {
                                 return false;
                             }
                         }
@@ -1086,8 +1201,6 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
                                     panels.flyouts.close(&panels.start);
                                 }
                                 panels.press(&m, v, i, false);
-                            } else if k == n && i != j && m.app(i).is_some() && m.app(j).is_some() {
-                                apps::move_app(&m.apps, i - 1, j - 1, &dir);
                             }
                         }
                     }
@@ -1118,6 +1231,7 @@ unsafe fn run(smoke: bool, stop: HANDLE, start: HANDLE, settings: HANDLE) -> boo
         if press.is_some() && GetCapture().is_null() {
             press = None;
             dragging = None;
+            panels.flyouts.end_tray_preview(&panels.start, false);
         }
     }
     true

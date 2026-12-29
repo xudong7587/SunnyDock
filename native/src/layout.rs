@@ -243,6 +243,45 @@ impl Layout {
     pub fn center(&self, i: usize) -> i32 {
         self.x + (self.tiles[i].x + self.tiles[i].size * 0.5).round() as i32
     }
+    pub fn commit_app(&mut self, from: usize, to: usize) {
+        let tile = self.tiles.remove(from);
+        self.tiles.insert(to, tile);
+        self.step(None, 0.);
+    }
+    // Drag previews move artwork only. Test against the unshifted slots,
+    // never against a neighbour that is sliding away from the pointer.
+    pub fn app_slot(&self, p: POINT, previous: Option<usize>) -> Option<usize> {
+        if self.split <= 1 {
+            return None;
+        }
+        let x = (p.x - self.x) as f32;
+        let y = (p.y - self.y) as f32;
+        let margin = (self.pitch - self.icon) * 0.5;
+        let last = self.split - 1;
+        let end = self.prefs.divider.unwrap_or(self.board[0] + self.board[2]);
+        let top = self.tiles[1..self.split]
+            .iter()
+            .fold(self.board[1], |a, t| a.min(t.y));
+        if x < self.tiles[1].x - margin
+            || x >= end
+            || y < top - 3. * self.k
+            || y > self.board[1] + self.board[3]
+        {
+            return None;
+        }
+        let mut slot = (1..last)
+            .find(|&i| x < self.tiles[i + 1].x - margin)
+            .unwrap_or(last);
+        if let Some(old) = previous.filter(|&i| (1..self.split).contains(&i)) {
+            if old.abs_diff(slot) == 1 {
+                let edge = self.tiles[old.max(slot)].x - margin;
+                if (x - edge).abs() < self.pitch * 0.075 {
+                    slot = old;
+                }
+            }
+        }
+        Some(slot)
+    }
     // Use the animated positions, including during magnification and reflow.
     // Return the insertion slot plus its local indicator position.
     pub fn tray_slot(&self, p: POINT) -> Option<(usize, i32)> {
@@ -387,6 +426,45 @@ mod tests {
             dpi: 1.25,
             primary: true,
         }
+    }
+    #[test]
+    fn app_slots_respect_start_divider_and_hysteresis() {
+        for width in [800, 1920, 3840] {
+            let mut l = Layout::new(&model(12), &screen(width));
+            assert_eq!(l.app_slot(at(&l, 0), None), None);
+            assert_eq!(l.app_slot(at(&l, l.split), None), None);
+            for i in 1..l.split {
+                let p = at(&l, i);
+                for _ in 0..32 {
+                    l.step(Some(p.x), 0.008);
+                }
+                let cur = at(&l, i);
+                assert_eq!(l.app_slot(cur, Some(i)), Some(i));
+                assert_eq!(
+                    l.app_slot(
+                        POINT {
+                            x: cur.x,
+                            y: l.y - 60
+                        },
+                        Some(i)
+                    ),
+                    None
+                );
+                if i > 1 {
+                    let boundary = l.x + (l.tiles[i].x - (l.pitch - l.icon) / 2.).round() as i32;
+                    for dx in [-1, 0, 1] {
+                        let pt = POINT {
+                            x: boundary + dx,
+                            y: l.top() + 10,
+                        };
+                        assert_eq!(l.app_slot(pt, Some(i - 1)), Some(i - 1));
+                        assert_eq!(l.app_slot(pt, Some(i)), Some(i));
+                    }
+                }
+            }
+        }
+        let l = Layout::new(&model(0), &screen(1920));
+        assert!(l.app_slot(at(&l, 0), None).is_none());
     }
     #[test]
     fn tray_slots_use_live_bounds_on_negative_monitor() {

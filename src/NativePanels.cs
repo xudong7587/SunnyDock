@@ -152,7 +152,7 @@ internal static partial class NativeTools {
                 MouseInput(l);
                 return IntPtr.Zero; // DefWindowProc must still receive WM_INPUT.
             }
-            if(msg<First||msg>First+15)return IntPtr.Zero;
+            if(msg<First||msg>First+17)return IntPtr.Zero;
             handled=true;
             int op=msg-First,cx=unchecked((int)w.ToInt64()),edge=unchecked((int)l.ToInt64());
             // Keep modal Win32 callbacks out of the WPF show/close paths.
@@ -164,6 +164,7 @@ internal static partial class NativeTools {
             return IntPtr.Zero;
         }
         void Command(int op,int cx,int edge){
+            if(op==17){EndReturnPreview(cx!=0);return;}
             if(op==14||op==15){Close();NativeCalendar.Toggle(op==15);return;}
             if(op==12){TrayDropResult(cx,edge);return;}
             if(op==13){MoveTray(unchecked((uint)cx),edge);return;}
@@ -178,19 +179,31 @@ internal static partial class NativeTools {
                 if(button)away.Reset();
                 return;
             }
-            bool hover=op>3;
-            if(hover&&((kind!=0&&!automatic)||Captured()||(anchor!=null&&anchor.ResidentCommandsOpen)))return;
-            int next=hover?op-3:op;
+            bool preview=op==16,hover=op>3;
+            uint? dragging=preview?DockDrag():null;
+            if(preview&&!dragging.HasValue)return; // a quick drop already finished
+            if(hover&&((kind!=0&&!automatic&&!(preview&&kind==Tray))||Captured()||(anchor!=null&&anchor.ResidentCommandsOpen)))return;
+            int next=preview?Tray:hover?op-3:op;
             var target=Screen.FromPoint(new System.Drawing.Point(cx,edge));
             if(!target.Bounds.Contains(cx,edge))return;
             if(kind==next&&anchor!=null&&anchor.screen.DeviceName==target.DeviceName&&
                 anchor.screen.Bounds==target.Bounds){
+                if(preview){
+                    // Reuse the current window while the pointer is held.
+                    // Cancelling restores it. A completed drop dismisses it.
+                    if(anchor.residentTrayPreview!=dragging){
+                        anchor.residentTrayPreview=dragging;away.Reset();
+                        anchor.RefreshResidentTray(tray);
+                    }
+                    return;
+                }
                 if(!hover&&!automatic){Close();return;}
                 // Clicking an automatic popup pins its existing surface.
                 button=true;away.Reset();
                 if(!hover){automatic=false;Publish();}
                 return;
             }
+            if(preview&&kind!=0&&!automatic)return;
             Close();
             readProfile();
             var owner=Owner(target,cx,edge);
@@ -200,6 +213,8 @@ internal static partial class NativeTools {
                 displayed=Widgets.OverflowItems().ToArray();
                 waiting=displayed.Length==0&&scanned==default(DateTime);
                 owner.bindResidentTrayEntry=BindResidentTrayEntry;
+                owner.residentTrayPreview=dragging;
+                openedForDrop=preview;
                 tray=owner.OpenResidentTray(waiting,readProfile);
                 if(tray==null||!tray.IsOpen){Close();return;}
                 tray.Closed+=Closed;
@@ -263,6 +278,17 @@ internal static partial class NativeTools {
             int buttons=Buttons(),down=buttons&~heldButtons;
             heldButtons=buttons;
             if(InTrayMenu()){away.Reset();escape=GetAsyncKeyState(0x1b)<0;return;}
+            if(PreviewingReturn()){
+                // Native capture owns Escape and the release. If its window
+                // vanishes, recover without waiting forever for a message.
+                escape=GetAsyncKeyState(0x1b)<0;
+                if(!away.IsRunning)away.Start();
+                else if(away.ElapsedMilliseconds>=300){
+                    if(DockDrag().HasValue)away.Reset();
+                    else EndReturnPreview(false);
+                }
+                return;
+            }
             if(down!=0&&Outside(WindowFromPoint(System.Windows.Forms.Cursor.Position))){Close();return;}
             // A non-activating popup cannot receive a routed Escape key.
             bool pressed=GetAsyncKeyState(0x1b)<0;
@@ -272,7 +298,7 @@ internal static partial class NativeTools {
             if(!automatic||button||Captured()||ContainsCursor()){away.Reset();return;}
             if(!away.IsRunning)away.Start();
             else if(away.ElapsedMilliseconds>=350){
-                if(kind==Tray&&DraggingFromDock())away.Reset();
+                if(kind==Tray&&DockDrag().HasValue)away.Reset();
                 else Close();
             }
         }
@@ -285,7 +311,8 @@ internal static partial class NativeTools {
         void Clear(){
             int previous=kind;
             if(previous==Tray){
-                if(anchor!=null)anchor.bindResidentTrayEntry=null;
+                if(anchor!=null){anchor.bindResidentTrayEntry=null;anchor.residentTrayPreview=null;}
+                openedForDrop=false;
                 CancelTrayPress();
             }
             if(window!=null){window.Closed-=Closed;window.PreviewKeyDown-=KeyDown;}
@@ -330,13 +357,13 @@ internal static partial class NativeTools {
             panel.Show();
             return panel;
         }
-        void UpdateTray(bool force=false){
+        void UpdateTray(bool force=false,bool redraw=false){
             if(disposed||kind!=Tray||tray==null||!tray.IsOpen||Captured())return;
             // Don't invalidate a target under the pointer, or recapture
             // the glass for a refresh that did not change a visible icon.
             if(!force&&displayed.Length>0&&ContainsCursor())return;
             var next=Widgets.OverflowItems().ToArray();
-            if(!waiting&&next.Length==displayed.Length&&next.Zip(displayed,(a,b)=>
+            if(!redraw&&!waiting&&next.Length==displayed.Length&&next.Zip(displayed,(a,b)=>
                 a.PinKey==b.PinKey&&a.Name==b.Name&&a.Icon==b.Icon&&a.PopupImage==b.PopupImage).All(same=>same))return;
             displayed=next;waiting=false;
             anchor.RefreshResidentTray(tray);Publish();

@@ -228,33 +228,52 @@ pub fn pin(app: &App, profile: &Path) {
     }
 }
 
-pub fn move_app(apps: &[App], from: usize, to: usize, profile: &Path) {
+fn order_key(key: &str) -> String {
+    installation(key).map_or_else(|| key.to_lowercase(), |own| own.key.clone())
+}
+
+// Called only on release. `to` is the index of the dragged app in the final
+// list. Pinning and placement are independent, so never rewrite pins.json.
+pub fn move_app(apps: &[App], from: usize, to: usize, profile: &Path) -> bool {
     if from >= apps.len() || to >= apps.len() || from == to {
-        return;
+        return false;
     }
     let mut config = match read_json(&profile.join("glass.json")) {
         Ok(v) if v.is_object() => v,
         Err(e) if e.kind() == io::ErrorKind::NotFound => crate::initial_config(profile),
-        _ => return,
+        _ => return false,
     };
-    let mut order: Vec<String> = apps.iter().map(|a| a.key.clone()).collect();
+    let mut order: Vec<String> = apps.iter().map(|a| order_key(&a.key)).collect();
     let key = order.remove(from);
     order.insert(to, key);
-    if let Some(rest) = config["order"].as_array() {
-        for old in rest.iter().filter_map(Value::as_str) {
-            if order.len() >= apps.len() + 200 {
-                break;
-            }
-            let old = installation(old).map_or_else(|| old.to_lowercase(), |own| own.key.clone());
-            if !order.contains(&old) {
-                order.push(old);
-            }
+    if !config["order"].is_null() {
+        let Some(rest) = config["order"].as_array() else {
+            return false;
+        };
+        if !rest.iter().all(Value::is_string) {
+            return false;
         }
+        // Match the desktop editor's history limit, including each closed app
+        // only once even if the old profile uses multiple spellings.
+        let mut seen: HashSet<_> = order.iter().cloned().collect();
+        order.extend(
+            rest.iter()
+                .filter_map(Value::as_str)
+                .map(order_key)
+                .filter(|key| seen.insert(key.clone()))
+                .take(200),
+        );
     }
-    config["order"] = Value::from(order);
-    if save(profile, "glass.json", &config).is_err() {
-        eprintln!("Could not save application order");
+    let order = Value::from(order);
+    if config["order"] == order {
+        return true;
     }
+    config["order"] = order;
+    if let Err(error) = save(profile, "glass.json", &config) {
+        eprintln!("Could not save application order: {error}");
+        return false;
+    }
+    true
 }
 
 pub fn activate_window(hwnd: isize) {
@@ -831,14 +850,17 @@ impl Scanner {
             let live: HashSet<&str> = result.iter().map(|a| a.path.as_str()).collect();
             self.metadata.retain(|path, _| live.contains(path.as_str()));
         }
+        self.apply_order(&mut result, config);
+        result
+    }
+
+    fn apply_order(&mut self, result: &mut [App], config: &Value) {
         // Foreground changes reorder EnumWindows. Keep the visual sequence
         // stable unless the user has explicitly reordered a tile.
         let mut preferred = HashMap::new();
         if let Some(order) = config["order"].as_array() {
             for (i, item) in order.iter().filter_map(Value::as_str).enumerate() {
-                let key =
-                    installation(item).map_or_else(|| item.to_lowercase(), |own| own.key.clone());
-                preferred.entry(key).or_insert(i);
+                preferred.entry(order_key(item)).or_insert(i);
             }
         }
         result.sort_by_key(|a| {
@@ -854,7 +876,6 @@ impl Scanner {
             (index, !a.pinned, previous)
         });
         self.order = result.iter().map(|a| a.key.clone()).collect();
-        result
     }
 }
 
@@ -869,6 +890,56 @@ mod tests {
         assert!(own.matches(r"\\?\C:\Programs\SunnyDock\SunnyDock.exe"));
         assert!(!own.matches(r"C:\Archive\SunnyDock\SunnyDock.Tools.exe"));
         assert!(!own.matches(r"C:\Programs\SunnyDock\Other.exe"));
+    }
+    #[test]
+    fn released_order_crosses_pins_and_survives_rescan() {
+        let profile =
+            std::env::temp_dir().join(format!("SunnyDock-order-test-{}", std::process::id()));
+        fs::create_dir(&profile).unwrap();
+        let path = profile.join("glass.json");
+        let config = json!({
+            "order": ["P1", "closed", "CLOSED", "p2", "r1"],
+            "rightOrder": ["up", "tray:player:7"],
+            "future": {"keep": [true, 12]}
+        });
+        save(&profile, "glass.json", &config).unwrap();
+        let original_pins = json!(["C:\\Original 1.lnk", "C:\\Original 2.lnk"]);
+        save(&profile, "pins.json", &original_pins).unwrap();
+        let mut apps = ["p1", "p2", "r1", "r2"].map(|key| App {
+            key: key.into(),
+            pinned: key.starts_with('p'),
+            ..App::default()
+        });
+        let mut scanner = Scanner::new();
+        assert!(!move_app(&apps, 0, 0, &profile));
+        assert!(!move_app(&apps, 0, apps.len(), &profile));
+        assert_eq!(read_json(&path).unwrap(), config);
+        for (from, to, expected) in [
+            (3, 0, ["r2", "p1", "p2", "r1"]),
+            (1, 3, ["r2", "p2", "r1", "p1"]),
+        ] {
+            assert!(move_app(&apps, from, to, &profile));
+            let saved = read_json(&path).unwrap();
+            let mut wanted = config.clone();
+            wanted["order"] = json!([expected[0], expected[1], expected[2], expected[3], "closed"]);
+            assert_eq!(saved, wanted);
+            apps.reverse(); // EnumWindows may report a different order.
+            scanner.apply_order(&mut apps, &saved);
+            assert_eq!(apps.each_ref().map(|a| a.key.as_str()), expected);
+            assert!(apps.iter().all(|a| a.pinned == a.key.starts_with('p')));
+        }
+        assert_eq!(
+            read_json(&profile.join("pins.json")).unwrap(),
+            original_pins
+        );
+        for bad in [r#"{"order": ["r2", null]}"#, "[]", "{"] {
+            fs::write(&path, bad).unwrap();
+            assert!(!move_app(&apps, 0, 1, &profile));
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_file(profile.join("pins.json")).unwrap();
+        fs::remove_dir(profile).unwrap();
     }
     #[test]
     fn independent_profile() {
@@ -908,7 +979,7 @@ mod tests {
             key: "other".into(),
             ..App::default()
         };
-        move_app(&[app.clone(), other], 0, 1, &profile);
+        assert!(move_app(&[app.clone(), other], 0, 1, &profile));
         let saved = read_json(&profile.join("glass.json")).unwrap();
         assert_eq!(saved["order"], json!(["other", app.key, "closed"]));
         assert_eq!(saved["art"], config["art"]);
